@@ -106,6 +106,7 @@ def run(trigger_reason="manual"):
             prod_ck = model_store.load_production_checkpoint()
             prod_val = trainer.evaluate_checkpoint_on_val(prod_ck)
             if prod_val:
+                mlflow_service.update_run_metrics(production["version"], prod_val)
                 production = {**production, "metrics": prod_val, "metrics_source": "system_val"}
                 logger.warning("Gate cung nguon: Production re-eval tren data/val = %s", prod_val)
         except Exception as err:

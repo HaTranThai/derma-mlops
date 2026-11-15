@@ -1,4 +1,5 @@
 import json
+import io
 import logging
 import os
 import tempfile
@@ -60,7 +61,7 @@ def _log_artifact(version_tag, metrics):
 def _seed_one(client, spec):
     mlflow.set_experiment(settings.MLFLOW_EXPERIMENT)
     with mlflow.start_run(run_name=f"seed_{spec['version_tag']}") as run:
-        mlflow.log_params({"architecture": "efficientnet_b0", "version": spec["version_tag"], "image_size": 224})
+        mlflow.log_params({"architecture": "dermalitenet", "version": spec["version_tag"], "image_size": 224})
         mlflow.log_metrics(spec["metrics"])
         _log_artifact(spec["version_tag"], spec["metrics"])
         run_id = run.info.run_id
@@ -144,6 +145,68 @@ def register_candidate(run_id, version_tag="smoke", stage="Staging", trigger_rea
     return {"version": int(version.version), "tag": version_tag, "stage": stage}
 
 
+def register_checkpoint(model_path=None, model_key=None, version_tag="dermalitenet"):
+    """Register a trusted notebook artifact as Staging and re-evaluate on system val."""
+    import torch
+
+    from app.services import model_store, trainer
+    from app.services.checkpoint_service import normalize_checkpoint
+
+    if bool(model_path) == bool(model_key):
+        raise ValueError("Cần truyền đúng một trong model_path hoặc model_key")
+    if model_key:
+        raw = model_store.get_bytes(model_key)
+    else:
+        with open(model_path, "rb") as handle:
+            raw = handle.read()
+
+    original = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+    checkpoint = normalize_checkpoint(original)
+    metrics = {}
+    notebook_metrics = original.get("val_metrics", {}) if isinstance(original, dict) else {}
+    metrics.update({
+        key: float(value)
+        for key, value in notebook_metrics.items()
+        if isinstance(value, (int, float))
+    })
+    system_metrics = trainer.evaluate_checkpoint_on_val(original)
+    if system_metrics:
+        metrics.update(system_metrics)
+    metrics["checkpoint_size_mb"] = round(len(raw) / 1024**2, 3)
+    system_profile = trainer._system_profile()
+
+    mlflow.set_experiment(settings.MLFLOW_EXPERIMENT)
+    with tempfile.TemporaryDirectory() as folder:
+        artifact_path = os.path.join(folder, f"model_{version_tag}.pt")
+        with open(artifact_path, "wb") as handle:
+            handle.write(raw)
+        with mlflow.start_run(run_name=f"import_{version_tag}") as run:
+            mlflow.log_params({
+                "architecture": checkpoint["model_name"],
+                "version": version_tag,
+                "image_size": checkpoint["image_size"],
+                "temperature": checkpoint["temperature"],
+                "data_version": checkpoint["data_version"],
+                "checkpoint_format": checkpoint["format"],
+                "benchmark_device": system_profile["device"],
+                "cpu_model": system_profile["cpu_model"],
+                "logical_cpu_count": system_profile["logical_cpu_count"],
+                "torch_threads": system_profile["torch_threads"],
+            })
+            if metrics:
+                mlflow.log_metrics(metrics)
+            mlflow.log_artifact(artifact_path, artifact_path="model")
+            run_id = run.info.run_id
+
+    candidate = register_candidate(
+        run_id,
+        version_tag=version_tag,
+        stage="Staging",
+        trigger_reason="notebook-import",
+    )
+    return {**candidate, "arch": checkpoint["model_name"], "metrics": metrics}
+
+
 def get_candidate():
     for item in reversed(list_versions()):
         if item["stage"] == "Staging":
@@ -212,6 +275,7 @@ def promote_version(version):
         _sync_production_to_store(version)
     except Exception as err:
         logger.warning("Sync production -> models bucket loi: %s", err)
+        raise RuntimeError(f"Không đồng bộ được model Production vào MinIO: {err}") from err
 
 
 def get_production():

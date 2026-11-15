@@ -1,6 +1,9 @@
 import logging
 import os
+import platform
+import resource
 import tempfile
+import time
 
 import mlflow
 import numpy as np
@@ -9,9 +12,12 @@ import torch.nn as nn
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import models, transforms
+from torchvision.transforms import InterpolationMode
 
 from app.core.config import settings
+from app.models.dermalitenet import DermaLiteNet
 from app.services import mlflow_service
+from app.services.checkpoint_service import deployment_checkpoint, normalize_checkpoint
 
 logger = logging.getLogger("trainer")
 
@@ -72,7 +78,102 @@ class _LesionDataset(Dataset):
         return self.transform(image), label
 
 
-SUPPORTED_ARCHS = ("efficientnet_b0", "resnet50", "mobilenet_v3_large")
+SUPPORTED_ARCHS = (
+    "dermalitenet",
+    "mobilenet_v3_small",
+    "shufflenet_v2_x0_5",
+    "squeezenet1_1",
+)
+
+
+def _system_profile():
+    memory = {}
+    try:
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                key, value = line.split(":", 1)
+                if key in {"MemTotal", "MemAvailable"}:
+                    memory[key] = float(value.strip().split()[0]) / 1024
+    except OSError:
+        pass
+    cpu_model = platform.processor() or platform.machine()
+    try:
+        with open("/proc/cpuinfo") as handle:
+            for line in handle:
+                if line.lower().startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    return {
+        "device": "cpu",
+        "cpu_model": cpu_model,
+        "logical_cpu_count": os.cpu_count() or 1,
+        "torch_threads": torch.get_num_threads(),
+        "ram_total_mb": round(memory.get("MemTotal", 0.0), 1),
+        "ram_available_mb": round(memory.get("MemAvailable", 0.0), 1),
+        "python": platform.python_version(),
+        "pytorch": str(torch.__version__),
+    }
+
+
+def _current_rss_mb():
+    try:
+        with open("/proc/self/statm") as handle:
+            resident_pages = int(handle.read().split()[1])
+        return resident_pages * os.sysconf("SC_PAGE_SIZE") / 1024**2
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def _benchmark_model(model, image_size, device, warmup=5, runs=30):
+    """Measure model-only batch=1 latency; preprocessing and I/O are excluded."""
+    warmup = max(1, int(warmup))
+    runs = max(5, int(runs))
+    sample = torch.zeros(1, 3, image_size, image_size, device=device)
+    model.eval()
+    with torch.inference_mode():
+        for _ in range(warmup):
+            model(sample)
+        timings = []
+        for _ in range(runs):
+            started = time.perf_counter()
+            model(sample)
+            timings.append((time.perf_counter() - started) * 1000)
+    p50 = float(np.percentile(timings, 50))
+    p95 = float(np.percentile(timings, 95))
+    return {
+        "latency_p50_ms": round(p50, 3),
+        "latency_p95_ms": round(p95, 3),
+        "throughput_images_per_sec": round(1000 / p50, 2) if p50 else 0.0,
+        "benchmark_runs": runs,
+    }
+
+
+def _model_profile(model):
+    total = sum(parameter.numel() for parameter in model.parameters())
+    trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+    return {
+        "parameter_count": total,
+        "trainable_parameter_count": trainable,
+        "fp32_size_mb": round(total * 4 / 1024**2, 3),
+    }
+
+
+def _resolve_architectures(smoke):
+    mode = smoke.get("comparison_mode", "single")
+    selected = smoke.get("archs") or []
+    if mode == "all":
+        architectures = list(SUPPORTED_ARCHS)
+    elif mode == "selected" and selected:
+        architectures = list(dict.fromkeys(selected))
+    else:
+        mode = "single"
+        architectures = [smoke.get("arch", "dermalitenet")]
+    invalid = sorted(set(architectures) - set(SUPPORTED_ARCHS))
+    if invalid:
+        raise ValueError(f"Kien truc khong ho tro: {invalid}")
+    return mode, architectures
 
 
 def _sample_per_class(samples, n, seed):
@@ -89,10 +190,26 @@ def _sample_per_class(samples, n, seed):
 
 
 def _build_model(arch, num_classes, freeze_backbone, pretrained=True, warm_start_state=None):
+    if arch == "dermalitenet":
+        try:
+            model = DermaLiteNet(num_classes=num_classes, pretrained=pretrained)
+        except Exception as err:
+            logger.warning("Khong tai duoc pretrained weights (%s), dung weights=None", err)
+            model = DermaLiteNet(num_classes=num_classes, pretrained=False)
+        if freeze_backbone:
+            model.features.requires_grad_(False)
+        if warm_start_state is not None:
+            try:
+                model.load_state_dict(warm_start_state, strict=True)
+                logger.warning("[%s] WARM-START tu Production (continual learning)", arch)
+            except Exception as err:
+                logger.warning("[%s] warm-start that bai (%s) -> dung pretrained", arch, err)
+        return model
+
     builders = {
-        "efficientnet_b0": (models.efficientnet_b0, getattr(models, "EfficientNet_B0_Weights", None)),
-        "resnet50": (models.resnet50, getattr(models, "ResNet50_Weights", None)),
-        "mobilenet_v3_large": (models.mobilenet_v3_large, getattr(models, "MobileNet_V3_Large_Weights", None)),
+        "mobilenet_v3_small": (models.mobilenet_v3_small, getattr(models, "MobileNet_V3_Small_Weights", None)),
+        "shufflenet_v2_x0_5": (models.shufflenet_v2_x0_5, getattr(models, "ShuffleNet_V2_X0_5_Weights", None)),
+        "squeezenet1_1": (models.squeezenet1_1, getattr(models, "SqueezeNet1_1_Weights", None)),
     }
     if arch not in builders:
         raise ValueError(f"Kien truc khong ho tro: {arch} (chon trong {SUPPORTED_ARCHS})")
@@ -106,12 +223,13 @@ def _build_model(arch, num_classes, freeze_backbone, pretrained=True, warm_start
     if freeze_backbone:
         for param in model.parameters():
             param.requires_grad = False
-    if arch == "resnet50":
+    if arch == "shufflenet_v2_x0_5":
         model.fc = nn.Linear(model.fc.in_features, num_classes)
-    elif arch == "mobilenet_v3_large":
+    elif arch == "mobilenet_v3_small":
         model.classifier[3] = nn.Linear(model.classifier[3].in_features, num_classes)
     else:
-        model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
+        model.classifier[1] = nn.Conv2d(512, num_classes, kernel_size=1)
+        model.num_classes = num_classes
     if warm_start_state is not None:
         try:
             model.load_state_dict(warm_start_state, strict=True)
@@ -147,7 +265,11 @@ def _evaluate(model, loader, device, num_classes, mel_index):
 
 def _eval_transform(image_size):
     return transforms.Compose([
-        transforms.Resize((image_size, image_size)),
+        transforms.Resize(
+            (image_size, image_size),
+            interpolation=InterpolationMode.BICUBIC,
+            antialias=True,
+        ),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
     ])
@@ -158,6 +280,7 @@ def evaluate_checkpoint_on_val(checkpoint, batch_size=32):
     val_root = settings.DATASET_VAL_PATH
     if not os.path.isdir(val_root):
         return None
+    checkpoint = normalize_checkpoint(checkpoint)
     classes = checkpoint["classes"]
     arch = checkpoint["model_name"]
     image_size = checkpoint.get("image_size", settings.IMAGE_SIZE)
@@ -170,21 +293,29 @@ def evaluate_checkpoint_on_val(checkpoint, batch_size=32):
     mel_index = classes.index("mel") if "mel" in classes else 0
     loader = DataLoader(_LesionDataset(val_samples, _eval_transform(image_size)), batch_size=batch_size, shuffle=False)
     metrics = _evaluate(model, loader, device, len(classes), mel_index)
+    metrics.update(_model_profile(model))
+    metrics.update(_benchmark_model(model, image_size, device))
     logger.warning("Re-eval Production tren data/val (%s anh): %s", len(val_samples), metrics)
     return metrics
 
 
 def _train_one(arch, train_loader, val_loader, n_train, n_val, classes, mel_index,
                image_size, epochs, batch_size, learning_rate, freeze_backbone, data_version, tag, seed,
-               warm_start_state=None, trigger_reason="manual"):
+               warm_start_state=None, trigger_reason="manual", benchmark_warmup=5,
+               benchmark_runs=30, system_profile=None):
     logger.warning("=== Train kien truc [%s] (tag=%s) ===", arch, tag)
+    total_started = time.perf_counter()
+    usage_before = resource.getrusage(resource.RUSAGE_SELF)
+    rss_before = _current_rss_mb()
     torch.manual_seed(seed)
     device = torch.device("cpu")
     model = _build_model(arch, len(classes), freeze_backbone, warm_start_state=warm_start_state).to(device)
+    model_metrics = _model_profile(model)
     criterion = nn.CrossEntropyLoss()
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.Adam(params, lr=learning_rate)
 
+    train_started = time.perf_counter()
     for epoch in range(epochs):
         model.train()
         running = 0.0
@@ -195,22 +326,53 @@ def _train_one(arch, train_loader, val_loader, n_train, n_val, classes, mel_inde
             optimizer.step()
             running += loss.item()
         logger.warning("[%s] Epoch %s/%s loss=%.4f", arch, epoch + 1, epochs, running / max(1, len(train_loader)))
+    train_seconds = time.perf_counter() - train_started
 
+    eval_started = time.perf_counter()
     metrics = _evaluate(model, val_loader, device, len(classes), mel_index)
-    logger.warning("[%s] metrics: %s", arch, metrics)
+    eval_seconds = time.perf_counter() - eval_started
+    metrics.update(model_metrics)
+    metrics.update(_benchmark_model(
+        model, image_size, device, warmup=benchmark_warmup, runs=benchmark_runs
+    ))
+    metrics.update({
+        "train_seconds": round(train_seconds, 3),
+        "eval_seconds": round(eval_seconds, 3),
+        "train_images_per_sec": round((n_train * epochs) / train_seconds, 2) if train_seconds else 0.0,
+        "process_rss_before_mb": round(rss_before, 1),
+        "process_rss_after_mb": round(_current_rss_mb(), 1),
+        "process_peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
+    })
 
     mlflow.set_tracking_uri(settings.MLFLOW_TRACKING_URI)
     mlflow.set_experiment(settings.MLFLOW_EXPERIMENT)
     with tempfile.TemporaryDirectory() as folder:
         ckpt_path = os.path.join(folder, f"model_{arch}_{tag}.pt")
-        torch.save({
-            "classes": classes,
-            "model_name": arch,
-            "version": tag,
-            "data_version": data_version,
-            "image_size": image_size,
-            "state_dict": model.state_dict(),
-        }, ckpt_path)
+        torch.save(deployment_checkpoint(
+            model=model,
+            model_name=arch,
+            classes=classes,
+            version=tag,
+            data_version=data_version,
+            image_size=image_size,
+            mean=IMAGENET_MEAN,
+            std=IMAGENET_STD,
+        ), ckpt_path)
+        total_seconds = time.perf_counter() - total_started
+        usage_after = resource.getrusage(resource.RUSAGE_SELF)
+        cpu_seconds = (
+            usage_after.ru_utime + usage_after.ru_stime
+            - usage_before.ru_utime - usage_before.ru_stime
+        )
+        logical_cpus = max(1, int((system_profile or {}).get("logical_cpu_count", 1)))
+        metrics["checkpoint_size_mb"] = round(os.path.getsize(ckpt_path) / 1024**2, 3)
+        metrics["total_run_seconds"] = round(total_seconds, 3)
+        metrics["process_cpu_seconds"] = round(cpu_seconds, 3)
+        metrics["process_cpu_percent_one_core"] = round(cpu_seconds / total_seconds * 100, 1) if total_seconds else 0.0
+        metrics["process_cpu_percent_capacity"] = (
+            round(cpu_seconds / total_seconds * 100 / logical_cpus, 1) if total_seconds else 0.0
+        )
+        logger.warning("[%s] quality + performance: %s", arch, metrics)
         with mlflow.start_run(run_name=f"smoke_{arch}_{tag}") as run:
             mlflow.log_params({
                 "architecture": arch,
@@ -222,6 +384,11 @@ def _train_one(arch, train_loader, val_loader, n_train, n_val, classes, mel_inde
                 "n_train": n_train,
                 "n_val": n_val,
                 "data_version": data_version,
+                "benchmark_device": "cpu",
+                "benchmark_batch_size": 1,
+                "cpu_model": (system_profile or {}).get("cpu_model", "unknown"),
+                "logical_cpu_count": (system_profile or {}).get("logical_cpu_count", 0),
+                "torch_threads": (system_profile or {}).get("torch_threads", 0),
             })
             mlflow.log_metrics(metrics)
             mlflow.log_artifact(ckpt_path, artifact_path="model")
@@ -241,8 +408,11 @@ def train_smoke(config, trigger_reason="manual"):
     seed = int(smoke.get("seed", 42))
     subset_per_class = smoke.get("subset_per_class")  # None => dùng hết số ảnh trong folder
     base_tag = smoke.get("version_tag", "smoke")
-    # archs: danh sách kiến trúc train để so sánh; nếu không có thì dùng arch đơn.
-    archs = smoke.get("archs") or [smoke.get("arch", "efficientnet_b0")]
+    comparison_mode, archs = _resolve_architectures(smoke)
+    benchmark_warmup = int(smoke.get("benchmark_warmup", 5))
+    benchmark_runs = int(smoke.get("benchmark_runs", 30))
+    warm_start_production = bool(smoke.get("warm_start_production", False))
+    system_profile = _system_profile()
 
     root = settings.DATASET_PATH
     if not os.path.isdir(root):
@@ -268,15 +438,16 @@ def train_smoke(config, trigger_reason="manual"):
     # Warm-start: nạp weights Production hiện tại làm khởi tạo (continual learning) nếu cùng kiến trúc + lớp.
     prod_state = None
     prod_arch = None
-    try:
-        from app.services import model_store
-        prod_ck = model_store.load_production_checkpoint()
-        if prod_ck.get("classes") == classes:
-            prod_state = prod_ck["state_dict"]
-            prod_arch = prod_ck["model_name"]
-            logger.warning("Co Production (%s) de warm-start", prod_arch)
-    except Exception as err:
-        logger.warning("Khong nap duoc Production de warm-start: %s", err)
+    if warm_start_production:
+        try:
+            from app.services import model_store
+            prod_ck = normalize_checkpoint(model_store.load_production_checkpoint())
+            if prod_ck.get("classes") == classes:
+                prod_state = prod_ck["state_dict"]
+                prod_arch = prod_ck["model_name"]
+                logger.warning("Co Production (%s) de warm-start", prod_arch)
+        except Exception as err:
+            logger.warning("Khong nap duoc Production de warm-start: %s", err)
 
     # Tập VAL cố định (data/val) để chấm điểm công bằng; nếu chưa có thì cắt ngẫu nhiên từ train.
     val_root = settings.DATASET_VAL_PATH
@@ -294,34 +465,61 @@ def train_smoke(config, trigger_reason="manual"):
 
     image_size = settings.IMAGE_SIZE
     train_tf = transforms.Compose([
-        transforms.RandomResizedCrop(image_size, scale=(0.7, 1.0)),
+        transforms.RandomResizedCrop(
+            image_size,
+            scale=(0.82, 1.0),
+            ratio=(0.90, 1.10),
+            interpolation=InterpolationMode.BICUBIC,
+            antialias=True,
+        ),
         transforms.RandomHorizontalFlip(),
+        transforms.RandomVerticalFlip(),
+        transforms.RandomRotation(180, interpolation=InterpolationMode.BILINEAR),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
     ])
-    eval_tf = transforms.Compose([
-        transforms.Resize((image_size, image_size)),
-        transforms.ToTensor(),
-        transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-    ])
+    eval_tf = _eval_transform(image_size)
     train_loader = DataLoader(_LesionDataset(train_samples, train_tf), batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(_LesionDataset(val_samples, eval_tf), batch_size=batch_size, shuffle=False)
 
     data_version = _data_version()
-    logger.warning("Smoke train %s kien truc %s | %s anh (%s train / %s val) | data=%s",
-                   len(archs), archs, len(samples), len(train_samples), len(val_samples), data_version)
+    logger.warning("Smoke mode=%s train %s kien truc %s | %s anh (%s train / %s val) | data=%s | may=%s",
+                   comparison_mode, len(archs), archs, len(samples), len(train_samples), len(val_samples),
+                   data_version, system_profile)
 
     candidates = []
     for arch in archs:
         tag = base_tag if len(archs) == 1 else f"{base_tag}_{arch}"
-        warm = prod_state if (prod_state is not None and arch == prod_arch) else None
+        warm = (
+            prod_state
+            if warm_start_production and prod_state is not None and arch == prod_arch
+            else None
+        )
         candidates.append(_train_one(
             arch, train_loader, val_loader, len(train_samples), len(val_samples), classes, mel_index,
             image_size, epochs, batch_size, learning_rate, freeze_backbone, data_version, tag, seed,
             warm_start_state=warm, trigger_reason=trigger_reason,
+            benchmark_warmup=benchmark_warmup, benchmark_runs=benchmark_runs,
+            system_profile=system_profile,
         ))
 
-    best = max(candidates, key=lambda c: c["metrics"]["macro_f1"])
-    ranking = " | ".join(f"{c['arch']}={c['metrics']['macro_f1']:.3f}" for c in candidates)
-    logger.warning("SO SANH macro_f1: %s -> BEST = %s", ranking, best["arch"])
-    return {"best": best, "candidates": candidates, "data_version": data_version}
+    best = max(candidates, key=lambda candidate: (
+        candidate["metrics"]["macro_f1"],
+        candidate["metrics"]["melanoma_recall"],
+        -candidate["metrics"]["latency_p95_ms"],
+    ))
+    ranking = " | ".join(
+        f"{candidate['arch']}: F1={candidate['metrics']['macro_f1']:.3f}, "
+        f"P95={candidate['metrics']['latency_p95_ms']:.2f}ms, "
+        f"train={candidate['metrics']['train_seconds']:.1f}s, "
+        f"params={int(candidate['metrics']['parameter_count'])}"
+        for candidate in candidates
+    )
+    logger.warning("SO SANH QUALITY + PERFORMANCE: %s -> BEST macro_f1 = %s", ranking, best["arch"])
+    return {
+        "best": best,
+        "candidates": candidates,
+        "data_version": data_version,
+        "comparison_mode": comparison_mode,
+        "system": system_profile,
+    }

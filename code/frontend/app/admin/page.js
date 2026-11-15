@@ -15,7 +15,7 @@ function StageBadge({ stage }) {
   return <span className={`rounded-full px-2 py-0.5 text-xs ${color}`}>{stage}</span>
 }
 
-const ARCHS = ["efficientnet_b0", "resnet50", "mobilenet_v3_large"]
+const ARCHS = ["dermalitenet", "mobilenet_v3_small", "shufflenet_v2_x0_5", "squeezenet1_1"]
 const FIELD =
   "mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100"
 
@@ -131,6 +131,7 @@ export default function Admin() {
   const [user, setUser] = useState(null)
   const [users, setUsers] = useState([])
   const [newUser, setNewUser] = useState({ username: "", password: "", role: "doctor" })
+  const [checkpoint, setCheckpoint] = useState({ model_key: "staging/dermalitenet_candidate.pt", version_tag: "dermalitenet" })
 
   useEffect(() => {
     setUser(getUser())
@@ -192,6 +193,23 @@ export default function Admin() {
       setError(e.message)
     }
     loadAll()
+  }
+
+  async function registerCheckpoint(e) {
+    e.preventDefault()
+    setError(null)
+    setMessage("Đang kiểm tra checkpoint và chấm trên data/val...")
+    try {
+      const data = await apiFetch("/api/admin/register-checkpoint", {
+        method: "POST",
+        body: JSON.stringify(checkpoint),
+      })
+      setMessage(`Đã đăng ký ${data.tag} (${data.arch}) vào Staging`)
+      loadAll()
+    } catch (err) {
+      setError(err.message)
+      setMessage(null)
+    }
   }
 
   async function saveConfig() {
@@ -312,6 +330,20 @@ export default function Admin() {
           desc={<>Mọi version model (từ MLflow). <b className="text-emerald-700">Production</b> = đang serve · <b className="text-amber-700">Staging</b> = candidate chờ duyệt. Nút <b>Promote</b> = đưa lên Production <b>thủ công</b> (bỏ qua gate).</>}
           right={<button onClick={() => action("seed-models")} className="btn-soft text-sm">Seed models</button>}
         />
+        <form onSubmit={registerCheckpoint} className="mb-5 grid gap-3 rounded-2xl border border-slate-100 bg-slate-50/60 p-4 md:grid-cols-[1fr_14rem_auto] md:items-end">
+          <Txt
+            label="MinIO model key"
+            value={checkpoint.model_key}
+            onChange={(value) => setCheckpoint((current) => ({ ...current, model_key: value }))}
+            hint="Bucket models, ví dụ staging/dermalitenet_candidate.pt"
+          />
+          <Txt
+            label="Version tag"
+            value={checkpoint.version_tag}
+            onChange={(value) => setCheckpoint((current) => ({ ...current, version_tag: value }))}
+          />
+          <button type="submit" className="btn-soft text-sm">Đăng ký checkpoint</button>
+        </form>
         <table className="w-full text-sm">
           <thead>
             <tr className="text-left text-slate-400">
@@ -324,6 +356,10 @@ export default function Admin() {
               <th>macro_f1</th>
               <th>mel_recall</th>
               <th>accuracy</th>
+              <th>Params</th>
+              <th>P95 (ms)</th>
+              <th>Train (s)</th>
+              <th>CKPT (MB)</th>
               <th></th>
             </tr>
           </thead>
@@ -345,6 +381,10 @@ export default function Admin() {
                 <td>{(m.metrics.macro_f1 ?? 0).toFixed(3)}</td>
                 <td>{(m.metrics.melanoma_recall ?? 0).toFixed(3)}</td>
                 <td>{(m.metrics.accuracy ?? 0).toFixed(3)}</td>
+                <td>{m.metrics.parameter_count ? Number(m.metrics.parameter_count).toLocaleString() : "—"}</td>
+                <td>{m.metrics.latency_p95_ms != null ? Number(m.metrics.latency_p95_ms).toFixed(2) : "—"}</td>
+                <td>{m.metrics.train_seconds != null ? Number(m.metrics.train_seconds).toFixed(1) : "—"}</td>
+                <td>{m.metrics.checkpoint_size_mb != null ? Number(m.metrics.checkpoint_size_mb).toFixed(2) : "—"}</td>
                 <td className="text-right">
                   {m.stage !== "Production" && (
                     <button
@@ -595,6 +635,7 @@ export default function Admin() {
                 <th>Gate</th>
                 <th>Promoted</th>
                 <th>Chuyển</th>
+                <th>So sánh</th>
               </tr>
             </thead>
             <tbody>
@@ -608,6 +649,48 @@ export default function Admin() {
                   <td>{r.promoted ? "✓" : "—"}</td>
                   <td className="text-slate-500">
                     {r.production_tag} → {r.candidate_tag}
+                  </td>
+                  <td>
+                    {r.detail?.trained?.candidates?.length ? (
+                      <details className="min-w-80 text-xs">
+                        <summary className="cursor-pointer text-cyan-700">
+                          {r.detail.trained.candidates.length} model · {r.detail.trained.comparison_mode}
+                        </summary>
+                        <div className="mt-2 rounded-lg bg-slate-50 p-2">
+                          <div className="mb-1 text-slate-500">
+                            CPU: {r.detail.trained.system?.cpu_model || "—"} · RAM {r.detail.trained.system?.ram_total_mb || 0} MB
+                          </div>
+                          {r.detail.production?.metrics && (
+                            <div className="grid grid-cols-5 gap-2 border-t border-slate-200 py-1 font-mono text-indigo-700">
+                              <span>Production cũ</span>
+                              <span>F1 {Number(r.detail.production.metrics.macro_f1 || 0).toFixed(3)}</span>
+                              <span>P95 {Number(r.detail.production.metrics.latency_p95_ms || 0).toFixed(2)}ms</span>
+                              <span>checkpoint</span>
+                              <span>{Number(r.detail.production.metrics.parameter_count || 0).toLocaleString()} params</span>
+                            </div>
+                          )}
+                          {r.detail.trained.candidates.map((candidate) => (
+                            <div key={candidate.version} className="border-t border-slate-200 py-1.5 font-mono">
+                              <div className="font-semibold text-slate-700">
+                                {candidate.arch} · F1 {Number(candidate.metrics?.macro_f1 || 0).toFixed(3)} · accuracy {Number(candidate.metrics?.accuracy || 0).toFixed(3)}
+                              </div>
+                              <div className="text-slate-500">
+                                Train {Number(candidate.metrics?.train_seconds || 0).toFixed(1)}s · eval {Number(candidate.metrics?.eval_seconds || 0).toFixed(1)}s · {Number(candidate.metrics?.train_images_per_sec || 0).toFixed(1)} ảnh/s
+                              </div>
+                              <div className="text-slate-500">
+                                Latency P50/P95 {Number(candidate.metrics?.latency_p50_ms || 0).toFixed(2)}/{Number(candidate.metrics?.latency_p95_ms || 0).toFixed(2)}ms · inference {Number(candidate.metrics?.throughput_images_per_sec || 0).toFixed(1)} ảnh/s
+                              </div>
+                              <div className="text-slate-500">
+                                {Number(candidate.metrics?.parameter_count || 0).toLocaleString()} params · FP32 {Number(candidate.metrics?.fp32_size_mb || 0).toFixed(2)}MB · checkpoint {Number(candidate.metrics?.checkpoint_size_mb || 0).toFixed(2)}MB
+                              </div>
+                              <div className="text-slate-500">
+                                RSS {Number(candidate.metrics?.process_rss_after_mb || 0).toFixed(1)}MB · peak {Number(candidate.metrics?.process_peak_rss_mb || 0).toFixed(1)}MB · CPU {Number(candidate.metrics?.process_cpu_percent_capacity || 0).toFixed(1)}%
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    ) : "—"}
                   </td>
                 </tr>
               ))}
@@ -659,6 +742,24 @@ export default function Admin() {
 
             <div>
               <h3 className="mb-2 text-sm font-bold text-slate-700">Smoke retrain (train thật)</h3>
+              <div className="mb-3 grid gap-3 md:grid-cols-[18rem_1fr] md:items-end">
+                <label className="block">
+                  <span className="text-xs font-semibold text-slate-500">Cách chạy model</span>
+                  <select
+                    value={config.smoke.comparison_mode || "single"}
+                    onChange={(e) => setSmoke("comparison_mode", e.target.value)}
+                    className={FIELD}
+                  >
+                    <option value="single">Một model chính</option>
+                    <option value="selected">Các model được chọn</option>
+                    <option value="all">Tất cả model nhẹ</option>
+                  </select>
+                </label>
+                <p className="rounded-xl bg-cyan-50 px-3 py-2 text-xs text-cyan-800">
+                  <b>single:</b> chỉ train “Model đơn”. <b>selected:</b> train các nút đã chọn. <b>all:</b> train cả 4 model,
+                  chọn Macro-F1 cao nhất rồi mới so với checkpoint Production cũ qua Gate.
+                </p>
+              </div>
               <div className="mb-3">
                 <span className="text-xs font-semibold text-slate-500">
                   Kiến trúc train để so sánh <span className="font-normal text-slate-400">(chọn ≥1; bỏ trống = dùng model đơn bên dưới)</span>
@@ -698,10 +799,15 @@ export default function Admin() {
                 <Num label="Learning rate" value={config.smoke.learning_rate} onChange={(v) => setSmoke("learning_rate", v)} step="0.0001" />
                 <Num label="Val fraction" value={config.smoke.val_fraction} onChange={(v) => setSmoke("val_fraction", v)} step="0.05" />
                 <Num label="Seed" value={config.smoke.seed} onChange={(v) => setSmoke("seed", v)} />
+                <Num label="Benchmark warmup" value={config.smoke.benchmark_warmup ?? 5} onChange={(v) => setSmoke("benchmark_warmup", v)} />
+                <Num label="Benchmark số lượt" value={config.smoke.benchmark_runs ?? 30} onChange={(v) => setSmoke("benchmark_runs", v)} />
                 <Txt label="Tag phiên bản" value={config.smoke.version_tag} onChange={(v) => setSmoke("version_tag", v)} />
               </div>
               <div className="mt-3">
                 <Toggle label="Freeze backbone (chỉ train head)" value={config.smoke.freeze_backbone} onChange={(v) => setSmoke("freeze_backbone", v)} />
+                <div className="mt-2">
+                  <Toggle label="Warm-start từ Production (tắt khi benchmark công bằng)" value={config.smoke.warm_start_production || false} onChange={(v) => setSmoke("warm_start_production", v)} />
+                </div>
               </div>
             </div>
 

@@ -11,7 +11,7 @@ from app.api.routers import admin, auth, health, monitoring, predict, prediction
 from app.db.database import pool
 from app.db.init_db import init_db
 from app.repositories import user_repository
-from app.services import auto_trigger
+from app.services import auto_trigger, model_refresh
 from app.services.gradcam_service import GradCAM
 from app.services.model_service import ModelService
 from app.services.storage_service import StorageService
@@ -40,12 +40,17 @@ async def lifespan(app: FastAPI):
 
     app.state.model_service = None
     app.state.gradcam = None
+    app.state.production_revision = None
     for attempt in range(1, 6):
         try:
             model_service = ModelService()
             app.state.model_service = model_service
             app.state.gradcam = GradCAM(model_service.model, model_service.target_layer)
             logger.info("Model loaded tu MinIO: %s (%s)", model_service.model_version, model_service.source)
+            try:
+                app.state.production_revision = model_refresh.production_revision()
+            except Exception:
+                pass
             break
         except Exception as err:
             logger.warning("Nap model tu MinIO lan %s that bai: %s", attempt, err)
@@ -54,10 +59,12 @@ async def lifespan(app: FastAPI):
         logger.warning("Chua co model Production trong MinIO (models/production/model.pt).")
 
     trigger_task = asyncio.create_task(auto_trigger.loop())
+    refresh_task = asyncio.create_task(model_refresh.loop(app))
 
     yield
 
     trigger_task.cancel()
+    refresh_task.cancel()
     try:
         pool.close()
     except Exception:

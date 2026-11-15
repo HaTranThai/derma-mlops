@@ -1,10 +1,10 @@
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.deps import require_admin
 from app.core.config import settings
 from app.repositories import config_repository, run_repository, user_repository
-from app.services import auto_trigger, eval_service, ingest_service, mlflow_service, prefect_trigger, retrain_service
+from app.services import auto_trigger, eval_service, ingest_service, mlflow_service, model_refresh, prefect_trigger, retrain_service
 from app.services.gradcam_service import GradCAM
 from app.services.model_service import ModelService
 
@@ -23,6 +23,17 @@ class PasswordRequest(BaseModel):
     password: str
 
 
+class RegisterCheckpointRequest(BaseModel):
+    model_path: str | None = None
+    model_key: str | None = None
+    version_tag: str = Field(
+        default="dermalitenet",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9._-]+$",
+    )
+
+
 @router.post("/seed-models", dependencies=[Depends(require_admin)])
 def seed_models():
     return {"created": mlflow_service.seed_models()}
@@ -31,6 +42,18 @@ def seed_models():
 @router.get("/models", dependencies=[Depends(require_admin)])
 def list_models():
     return {"model_name": settings.MLFLOW_MODEL_NAME, "versions": mlflow_service.list_versions()}
+
+
+@router.post("/register-checkpoint", dependencies=[Depends(require_admin)])
+def register_checkpoint(payload: RegisterCheckpointRequest):
+    try:
+        return mlflow_service.register_checkpoint(
+            model_path=payload.model_path,
+            model_key=payload.model_key,
+            version_tag=payload.version_tag.strip() or "dermalitenet",
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, KeyError) as err:
+        raise HTTPException(status_code=400, detail=f"Không đăng ký được checkpoint: {err}")
 
 
 @router.get("/config", dependencies=[Depends(require_admin)])
@@ -54,9 +77,20 @@ def retrain():
 
 
 @router.post("/promote/{version}", dependencies=[Depends(require_admin)])
-def promote(version: int):
-    mlflow_service.promote_version(version)
-    return {"status": "ok", "promoted_version": version}
+def promote(request: Request, version: int):
+    try:
+        mlflow_service.promote_version(version)
+        model_service = ModelService()
+    except Exception as err:
+        raise HTTPException(status_code=400, detail=f"Không promote được model: {err}")
+    request.app.state.model_service = model_service
+    request.app.state.gradcam = GradCAM(model_service.model, model_service.target_layer)
+    request.app.state.production_revision = model_refresh.production_revision()
+    return {
+        "status": "ok",
+        "promoted_version": version,
+        "serving_model": model_service.model_version,
+    }
 
 
 @router.post("/eval-production-val", dependencies=[Depends(require_admin)])

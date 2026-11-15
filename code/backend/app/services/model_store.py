@@ -84,11 +84,11 @@ def load_production_checkpoint():
     import torch
 
     data = get_bytes(PROD_KEY)
-    return torch.load(io.BytesIO(data), map_location="cpu")
+    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=False)
 
 
 def load_checkpoint(key):
     import torch
 
     data = get_bytes(key)
-    return torch.load(io.BytesIO(data), map_location="cpu")
+    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=False)

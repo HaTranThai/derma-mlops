@@ -6,6 +6,7 @@ class Settings:
     LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.5"))
     IMAGE_SIZE = int(os.getenv("IMAGE_SIZE", "224"))
     TOP_K = int(os.getenv("TOP_K", "3"))
+    MODEL_REFRESH_SECONDS = int(os.getenv("MODEL_REFRESH_SECONDS", "30"))
     MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(15 * 1024 * 1024)))
 
     DATASET_PATH = os.getenv("DATASET_PATH", "data/subset")
