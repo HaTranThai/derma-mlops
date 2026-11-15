@@ -8,10 +8,11 @@ Hệ thống MLOps **đầu-cuối** cho bài toán phân loại tổn thương 
 
 ## 1. Tính năng chính
 
-- **Serving + giải thích**: API `/predict` trả top-k + **Grad-CAM** (vùng model chú ý); model nạp **từ MinIO**.
+- **Serving + giải thích**: API `/predict` trả top-k + **Grad-CAM** + entropy/margin; model nạp **từ MinIO** và tự reload khi Production đổi.
 - **Giám sát**: Prometheus + Grafana; phát hiện **drift** (chất lượng ảnh + PSI phân bố lớp) + tỉ lệ confidence thấp.
 - **Human-in-the-loop**: hàng chờ **review** ảnh confidence thấp → bác sĩ gán nhãn.
 - **Active-learning khép kín**: review → **ingest** (có **leak-guard** chống trùng val/test) → **DVC** version dữ liệu → **retrain**.
+- **So sánh model nhẹ**: retrain một model, nhóm được chọn hoặc cả bốn model; log chất lượng, thời gian train, latency, throughput, tham số, checkpoint và CPU/RAM vào MLflow.
 - **Huấn luyện lại có kiểm soát**: warm-start từ Production, train & so sánh nhiều kiến trúc, đánh giá trên tập `val` cố định.
 - **Promote Gate**: re-eval Production trên `val` (so cùng nguồn) + **sàn an toàn** `melanoma_recall ≥ 0.40` + biên cải thiện — chỉ promote khi thực sự tốt hơn.
 - **Tự động hoá**: 4 tín hiệu **S1–S4** (đủ review / drift / accuracy giảm / định kỳ) tự kích retrain; tự bỏ qua khi không có dữ liệu mới.
@@ -26,7 +27,7 @@ Hệ thống MLOps **đầu-cuối** cho bài toán phân loại tổn thương 
 | Lớp | Công cụ |
 |---|---|
 | Serving API | **FastAPI** (Python) |
-| Mô hình | **PyTorch / torchvision** (efficientnet_b0 · resnet50 · mobilenet_v3_large) |
+| Mô hình | **DermaLiteNet** (<1M tham số, MobileNetV3-Small + ECA + GeM) cùng các baseline nhẹ |
 | Giao diện | **Next.js** + React + Tailwind |
 | CSDL | **PostgreSQL** (app + backend MLflow) |
 | Object storage | **MinIO** (model · ảnh · DVC remote · MLflow artifacts) |
@@ -37,7 +38,7 @@ Hệ thống MLOps **đầu-cuối** cho bài toán phân loại tổn thương 
 | Giám sát | **Prometheus** + **Grafana** |
 | Đóng gói | **Docker Compose** (12 service) · **GitHub Actions** (CI) |
 
-Chi tiết kiến trúc + sơ đồ: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Cơ chế DVC/Prefect/MLflow: [docs/giai-thich-he-thong-mlops.md](docs/giai-thich-he-thong-mlops.md).
+Notebook huấn luyện và xuất artifact: [notebooks/DermaLiteNet.ipynb](notebooks/DermaLiteNet.ipynb).
 
 ---
 
@@ -66,10 +67,14 @@ cd code
 docker compose up --build        # khởi động 12 service
 ```
 
-**Nạp model Production** (hệ thống serving model từ MinIO, không đọc file local):
-- Huấn luyện bằng [notebooks/01_train_models.ipynb](notebooks/01_train_models.ipynb) (Kaggle/GPU) → ra `production.pt`.
-- Đăng ký vào MLflow (tự đẩy lên MinIO + set Production) — xem [docs/giai-thich-he-thong-mlops.md](docs/giai-thich-he-thong-mlops.md).
-- Hoặc dùng `POST /admin/seed-models` để seed model demo khi mới dựng.
+**Nạp DermaLiteNet** (serving đọc model từ MinIO):
+
+1. Chạy [notebooks/DermaLiteNet.ipynb](notebooks/DermaLiteNet.ipynb) trên Kaggle để tạo `dermalitenet_candidate.pt`.
+2. Upload file vào bucket MinIO `models`, ví dụ key `staging/dermalitenet_candidate.pt`.
+3. Trong trang Admin → Model Registry, nhập model key và version tag rồi chọn **Đăng ký checkpoint**. Hệ thống kiểm tra schema, chấm lại trên `data/val`, log MLflow và đưa model vào Staging.
+4. Chỉ promote sau khi gate đạt. Promote thủ công sẽ đồng bộ MinIO và reload ngay; promote từ Prefect được API tự phát hiện trong tối đa 30 giây.
+
+Các baseline dùng để so sánh đều là model nhẹ: `mobilenet_v3_small`, `shufflenet_v2_x0_5` và `squeezenet1_1`. Có thể dùng `POST /admin/seed-models` để seed model demo khi mới dựng.
 
 **Truy cập**:
 
@@ -103,12 +108,13 @@ docker compose up --build        # khởi động 12 service
 | Method | Endpoint | Mô tả | Bảo vệ |
 |---|---|---|---|
 | POST | `/auth/login` · GET `/auth/me` | Đăng nhập (trả JWT) · thông tin user | public · token |
-| POST | `/predict` | Dự đoán + Grad-CAM (lưu ảnh MinIO, log Kafka→Postgres, tính drift) | token |
+| POST | `/predict` | Dự đoán calibrated + Grad-CAM + entropy/margin (lưu MinIO, log Kafka→Postgres) | token |
 | GET | `/predictions` · `/predictions/{id}` | Lịch sử dự đoán | token |
 | GET | `/predictions/{id}/image` | Ảnh gốc (cho thẻ `<img>`) | public |
 | GET | `/reviews/queue` · POST `/reviews` | Hàng chờ review · gửi nhãn | token |
 | GET | `/monitoring/stats` | Thống kê | token |
 | GET | `/metrics` | Metrics Prometheus | public |
+| POST | `/admin/register-checkpoint` | Đăng ký checkpoint notebook từ MinIO vào MLflow Staging | role `admin` |
 | ALL | `/admin/*` | registry, retrain, gate, promote, ingest-reviews, reload-model, config, runs, **users** (CRUD tài khoản)… | role `admin` |
 
 ---
@@ -124,8 +130,8 @@ headloader/
 │   ├── mlflow/ · prefect/ · postgres/ · monitoring/   # Dockerfile/cấu hình từng service
 │   ├── scripts/        # mô phỏng streaming + tạo ảnh drift
 │   └── docker-compose.yml
-├── docs/               # ARCHITECTURE · giai-thich-he-thong-mlops · plan · SECURITY · performance
-├── notebooks/          # 01_train_models.ipynb (huấn luyện trên Kaggle/GPU)
+├── docs/               # Tài liệu tích hợp DermaLiteNet · luận văn · slide
+├── notebooks/          # DermaLiteNet.ipynb (train, calibration, export artifact trên Kaggle/GPU)
 ├── data/               # *.dvc (con trỏ DVC); ảnh gitignored
 └── tests/performance/  # k6 load test
 ```
@@ -146,17 +152,16 @@ cd code/backend && pip install -r requirements-dev.txt && pytest
 
 | Tài liệu | Nội dung |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Kiến trúc tổng, ERD, sequence, luồng tín hiệu |
-| [docs/giai-thich-he-thong-mlops.md](docs/giai-thich-he-thong-mlops.md) | Cơ chế DVC · Prefect · MLflow · MinIO |
-| [docs/SECURITY.md](docs/SECURITY.md) | Ghi chú bảo mật |
-| [docs/performance/PERF-REPORT.md](docs/performance/PERF-REPORT.md) | Báo cáo hiệu năng (k6) |
-| [docs/plan.md](docs/plan.md) | Kế hoạch & sơ đồ (mermaid) |
+| [notebooks/DermaLiteNet.ipynb](notebooks/DermaLiteNet.ipynb) | DermaLiteNet: train, calibration và export artifact |
+| [docs/DERMALITENET-INTEGRATION.md](docs/DERMALITENET-INTEGRATION.md) | Contract artifact, đăng ký Staging, serving và promote |
+| [docs/tiendo/noi-dung-luan-van-mlops-phan-loai-ton-thuong-da.md](docs/tiendo/noi-dung-luan-van-mlops-phan-loai-ton-thuong-da.md) | Nội dung luận văn và mô tả hệ thống |
+| [docs/slide/TranThaiHa_Thesis.pdf](docs/slide/TranThaiHa_Thesis.pdf) | Slide trình bày hệ thống |
 
 ---
 
 ## 9. Giới hạn đã biết (trung thực)
 
-- Suy luận chạy **CPU** trong stack → model train trong hệ (chế độ smoke) chỉ để **demo vòng lặp**; model mạnh nên huấn luyện trên **Kaggle/GPU** rồi nạp vào.
+- Suy luận DermaLiteNet chạy **CPU** trong stack; huấn luyện chính vẫn thực hiện trên **Kaggle/GPU**, còn smoke retraining trong hệ dùng để kiểm chứng vòng lặp MLOps.
 - Bảo mật **demo-grade**: đã có JWT + RBAC + bcrypt, nhưng còn mật khẩu mặc định, chưa TLS/refresh-token/pentest.
 - HA: Postgres/MinIO/Kafka còn **single-node**.
 - "Drift" gồm heuristic chất lượng ảnh + PSI phân bố lớp (chưa drift trên embedding đầy đủ); tín hiệu S3 đo trên ảnh đã review nên thiên về ca khó.
