@@ -18,7 +18,12 @@ def test_config_has_core_keys():
 
 def test_smoke_block_present():
     smoke = DEFAULT_RETRAIN_CONFIG["smoke"]
-    for key in ("epochs", "batch_size", "learning_rate", "freeze_backbone", "val_fraction"):
+    assert smoke["arch"] == "dermalitenet"
+    assert smoke["comparison_mode"] == "single"
+    for key in (
+        "epochs", "batch_size", "learning_rate", "freeze_backbone", "val_fraction",
+        "warm_start_production", "benchmark_warmup", "benchmark_runs",
+    ):
         assert key in smoke, key
 
 

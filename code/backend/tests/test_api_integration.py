@@ -7,12 +7,14 @@ from app.repositories import monitoring_repository, prediction_repository, revie
 
 
 class StubModel:
-    model_version = "efficientnet_b0_v2"
+    model_version = "dermalitenet_v2"
     classes = ["akiec", "bcc", "bkl", "df", "mel", "nv", "vasc"]
 
 
 STATS = {
-    "window": 200, "total": 0, "avg_confidence": 0.0, "avg_latency_ms": 0.0,
+    "window": 200, "total": 0, "avg_confidence": 0.0,
+    "avg_prediction_entropy": 0.0, "avg_confidence_margin": 0.0,
+    "avg_latency_ms": 0.0,
     "low_confidence_rate": 0.0, "drift_rate": 0.0, "input_quality_anomaly_rate": 0.0,
     "population_drift_psi": 0.0, "population_drift_level": "none",
     "class_distribution": [], "review_queue": 0,
@@ -43,7 +45,7 @@ def client(monkeypatch):
 def test_health_returns_model_version(client):
     res = client.get("/health")
     assert res.status_code == 200
-    assert res.json()["model_version"] == "efficientnet_b0_v2"
+    assert res.json()["model_version"] == "dermalitenet_v2"
 
 
 def test_review_queue_ok(client):
