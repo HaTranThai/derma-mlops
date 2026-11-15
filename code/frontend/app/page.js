@@ -181,7 +181,7 @@ export default function Home() {
 
       {result && (
         <section className="glass-card mt-6 animate-fade-up p-6">
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className={`rounded-2xl bg-gradient-to-br ${tone.split(" ").slice(0, 2).join(" ")} p-[1.5px]`}>
               <div className="rounded-2xl bg-white p-4">
                 <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Lớp dự đoán</div>
@@ -202,6 +202,11 @@ export default function Home() {
             <div className="rounded-2xl border border-slate-100 bg-gradient-to-br from-indigo-50 to-white p-4">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Latency</div>
               <div className="mt-1 text-2xl font-extrabold text-slate-900">{result.latency_ms}<span className="text-base font-semibold text-slate-400"> ms</span></div>
+            </div>
+            <div className="rounded-2xl border border-slate-100 bg-gradient-to-br from-violet-50 to-white p-4">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Biên tin cậy</div>
+              <div className="mt-1 text-2xl font-extrabold text-slate-900">{(result.confidence_margin * 100).toFixed(1)}%</div>
+              <div className="mt-1 text-xs text-slate-400">entropy {result.entropy.toFixed(3)} · T={result.temperature.toFixed(2)}</div>
             </div>
           </div>
 

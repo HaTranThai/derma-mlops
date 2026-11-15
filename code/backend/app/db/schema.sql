@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS predictions (
     image_height       INT,
     predicted_class    VARCHAR(16) NOT NULL,
     confidence         REAL NOT NULL,
+    prediction_entropy REAL,
+    confidence_margin  REAL,
+    temperature        REAL NOT NULL DEFAULT 1.0,
     top_k              JSONB NOT NULL,
     latency_ms         INT,
     model_version      VARCHAR(64) NOT NULL,
@@ -18,6 +21,10 @@ CREATE TABLE IF NOT EXISTS predictions (
     source             VARCHAR(16) NOT NULL DEFAULT 'web',
     correlation_id     VARCHAR(64)
 );
+
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS prediction_entropy REAL;
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS confidence_margin REAL;
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS temperature REAL NOT NULL DEFAULT 1.0;
 
 CREATE INDEX IF NOT EXISTS idx_pred_created ON predictions (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pred_class   ON predictions (predicted_class);

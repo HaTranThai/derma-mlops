@@ -14,6 +14,9 @@ class PredictResponse(BaseModel):
     prediction_id: str
     predicted_class: str
     confidence: float
+    entropy: float
+    confidence_margin: float
+    temperature: float
     top_k: List[TopKItem]
     is_low_confidence: bool
     model_version: str
@@ -32,6 +35,9 @@ class PredictionRecord(BaseModel):
     created_at: datetime
     predicted_class: str
     confidence: float
+    entropy: Optional[float] = None
+    confidence_margin: Optional[float] = None
+    temperature: Optional[float] = None
     top_k: List[Any]
     latency_ms: Optional[int] = None
     model_version: str
@@ -95,6 +101,8 @@ class MonitoringStats(BaseModel):
     window: int
     total: int
     avg_confidence: float
+    avg_prediction_entropy: float
+    avg_confidence_margin: float
     avg_latency_ms: float
     low_confidence_rate: float
     drift_rate: float

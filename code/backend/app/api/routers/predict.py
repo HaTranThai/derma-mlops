@@ -38,7 +38,8 @@ async def predict(request: Request, file: UploadFile = File(...), source: str = 
 
     start = time.time()
     tensor = model_service.preprocess(image)
-    probs = model_service.predict(tensor)
+    prediction = model_service.predict_with_uncertainty(tensor)
+    probs = prediction["probabilities"]
     latency_ms = int((time.time() - start) * 1000)
 
     pred_idx = int(probs.argmax())
@@ -66,6 +67,7 @@ async def predict(request: Request, file: UploadFile = File(...), source: str = 
     metrics.record_prediction(
         predicted_class, confidence, latency_ms / 1000.0, brightness,
         is_low_confidence, is_drift_suspected,
+        prediction["entropy"], prediction["confidence_margin"],
     )
 
     _persist(
@@ -84,12 +86,18 @@ async def predict(request: Request, file: UploadFile = File(...), source: str = 
         brightness=brightness,
         blur=blur,
         source=source,
+        entropy=prediction["entropy"],
+        confidence_margin=prediction["confidence_margin"],
+        temperature=prediction["temperature"],
     )
 
     return PredictResponse(
         prediction_id=prediction_id,
         predicted_class=predicted_class,
         confidence=round(confidence, 4),
+        entropy=round(prediction["entropy"], 4),
+        confidence_margin=round(prediction["confidence_margin"], 4),
+        temperature=round(prediction["temperature"], 4),
         top_k=[TopKItem(**item) for item in top_k],
         is_low_confidence=is_low_confidence,
         model_version=model_service.model_version,
@@ -101,7 +109,7 @@ async def predict(request: Request, file: UploadFile = File(...), source: str = 
 
 def _persist(storage, image, raw, content_type, prediction_id, top_k, predicted_class,
              confidence, latency_ms, model_service, is_low_confidence, is_drift_suspected,
-             brightness, blur, source):
+             brightness, blur, source, entropy, confidence_margin, temperature):
     if storage is None:
         return
     try:
@@ -116,6 +124,9 @@ def _persist(storage, image, raw, content_type, prediction_id, top_k, predicted_
             "image_height": image.height,
             "predicted_class": predicted_class,
             "confidence": confidence,
+            "prediction_entropy": entropy,
+            "confidence_margin": confidence_margin,
+            "temperature": temperature,
             "top_k": top_k,
             "latency_ms": latency_ms,
             "model_version": model_service.model_version,

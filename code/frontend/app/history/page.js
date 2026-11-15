@@ -84,6 +84,11 @@ export default function History() {
               <div className="mt-0.5 text-sm text-slate-500">
                 Tin cậy <span className="font-semibold text-slate-700">{(item.confidence * 100).toFixed(1)}%</span> · {item.latency_ms} ms · {item.model_version}
               </div>
+              {item.confidence_margin != null && (
+                <div className="text-xs text-slate-400">
+                  margin {(item.confidence_margin * 100).toFixed(1)}% · entropy {item.entropy?.toFixed(3)} · T={item.temperature?.toFixed(2)}
+                </div>
+              )}
               <div className="text-xs text-slate-400">{item.prediction_id}</div>
             </div>
             {item.is_low_confidence && (

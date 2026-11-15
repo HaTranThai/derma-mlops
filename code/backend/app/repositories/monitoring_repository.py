@@ -8,12 +8,15 @@ SELECT predicted_class, count(*) AS count FROM predictions GROUP BY predicted_cl
 
 SUMMARY_SQL = """
 WITH recent AS (
-    SELECT confidence, latency_ms, is_low_confidence, is_drift_suspected
+    SELECT confidence, prediction_entropy, confidence_margin, latency_ms,
+           is_low_confidence, is_drift_suspected
     FROM predictions ORDER BY created_at DESC LIMIT %(window)s
 )
 SELECT
     count(*) AS total,
     coalesce(avg(confidence), 0) AS avg_confidence,
+    coalesce(avg(prediction_entropy), 0) AS avg_prediction_entropy,
+    coalesce(avg(confidence_margin), 0) AS avg_confidence_margin,
     coalesce(avg(latency_ms), 0) AS avg_latency_ms,
     coalesce(avg(CASE WHEN is_low_confidence THEN 1.0 ELSE 0.0 END), 0) AS low_confidence_rate,
     coalesce(avg(CASE WHEN is_drift_suspected THEN 1.0 ELSE 0.0 END), 0) AS drift_rate
@@ -73,6 +76,8 @@ def summary(window):
         "window": window,
         "total": stats["total"],
         "avg_confidence": float(stats["avg_confidence"]),
+        "avg_prediction_entropy": float(stats["avg_prediction_entropy"]),
+        "avg_confidence_margin": float(stats["avg_confidence_margin"]),
         "avg_latency_ms": float(stats["avg_latency_ms"]),
         "low_confidence_rate": float(stats["low_confidence_rate"]),
         "input_quality_anomaly_rate": float(stats["drift_rate"]),

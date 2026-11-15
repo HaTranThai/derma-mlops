@@ -104,6 +104,8 @@ export default function Monitoring() {
 
           <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-3">
             <Stat label="Chờ review" value={data.review_queue} tone="amber" icon={I.queue} />
+            <Stat label="Entropy TB" value={data.avg_prediction_entropy.toFixed(3)} hint="cao hơn = ít chắc chắn hơn" tone="indigo" icon={I.warn} />
+            <Stat label="Biên tin cậy TB" value={`${(data.avg_confidence_margin * 100).toFixed(1)}%`} hint="top-1 trừ top-2" tone="teal" icon={I.conf} />
           </div>
 
           <h2 className="mb-3 mt-8 font-bold text-slate-900">Phân phối lớp dự đoán</h2>
