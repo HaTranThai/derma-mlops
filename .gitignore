@@ -15,6 +15,7 @@ venv/
 # Models & data (quản lý bằng DVC/MinIO sau)
 models/production/*.pt
 data/raw/
+data/ham10000_raw/
 data/interim/
 data/processed/
 data/simulation/
@@ -22,6 +23,7 @@ data/simulation/
 
 # Build / cache
 dist/
+work/
 .pytest_cache/
 
 # IDE
