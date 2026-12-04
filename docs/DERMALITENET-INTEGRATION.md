@@ -120,6 +120,6 @@ Target layer của DermaLiteNet là block cuối trong `model.features`. Grad-CA
 ## 8. Lưu ý an toàn
 
 - Chỉ import checkpoint từ nguồn tin cậy vì checkpoint PyTorch được deserialize bằng `torch.load`.
-- `status=candidate_not_approved` trong artifact không có nghĩa model đã được duyệt; MLflow stage và promote gate mới quyết định trạng thái triển khai.
+- `status=candidate_not_approved` là metadata của artifact. Prefect phát hành qua gate. Admin có thể chọn bản Staging để Promote trực tiếp sau kiểm tra khả năng nạp và lưu nhật ký. Phiên bản đang phục vụ được đối chiếu qua MLflow, manifest MinIO và `/health`.
 - Confidence đã calibration vẫn không phải độ chắc chắn lâm sàng và không thay thế chẩn đoán bác sĩ.
 - `resume_last.pt` là checkpoint nội bộ của training, không được dùng cho serving.

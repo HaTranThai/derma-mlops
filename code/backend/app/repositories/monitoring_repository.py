@@ -3,14 +3,14 @@ import math
 from app.db.database import pool
 
 BASELINE_DIST_SQL = """
-SELECT predicted_class, count(*) AS count FROM predictions GROUP BY predicted_class
+SELECT predicted_class, count(*) AS count FROM predictions WHERE case_image_id IS NULL GROUP BY predicted_class
 """
 
 SUMMARY_SQL = """
 WITH recent AS (
     SELECT confidence, prediction_entropy, confidence_margin, latency_ms,
            is_low_confidence, is_drift_suspected
-    FROM predictions ORDER BY created_at DESC LIMIT %(window)s
+    FROM predictions WHERE case_image_id IS NULL ORDER BY created_at DESC LIMIT %(window)s
 )
 SELECT
     count(*) AS total,
@@ -25,7 +25,7 @@ FROM recent
 
 CLASS_DIST_SQL = """
 WITH recent AS (
-    SELECT predicted_class FROM predictions ORDER BY created_at DESC LIMIT %(window)s
+    SELECT predicted_class FROM predictions WHERE case_image_id IS NULL ORDER BY created_at DESC LIMIT %(window)s
 )
 SELECT predicted_class, count(*) AS count
 FROM recent GROUP BY predicted_class ORDER BY count DESC
@@ -35,7 +35,7 @@ QUEUE_COUNT_SQL = """
 SELECT count(*) AS total
 FROM predictions p
 LEFT JOIN reviews r ON r.prediction_id = p.prediction_id
-WHERE p.is_low_confidence = true AND r.id IS NULL
+WHERE p.case_image_id IS NULL AND r.review_status IS DISTINCT FROM 'reviewed'
 """
 
 

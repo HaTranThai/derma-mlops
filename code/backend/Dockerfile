@@ -10,6 +10,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
+# Compose mounts the DVC workspace at /app without the host Git repository.
+RUN dvc config --system core.no_scm true
+
 ENV PYTHONPATH=/app
 EXPOSE 8000
 

@@ -3,7 +3,7 @@ from prefect import flow, task
 from app.services import retrain_service
 
 
-@task(retries=2, retry_delay_seconds=3)
+@task
 def run_retraining(trigger_reason):
     return retrain_service.run(trigger_reason)
 

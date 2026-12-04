@@ -1,62 +1,61 @@
 "use client"
 
-import { useState } from "react"
 import { useRouter } from "next/navigation"
+import { useState } from "react"
 
 import { apiFetch } from "../../lib/api"
 import { setAuth } from "../../lib/auth"
-
-const FIELD =
-  "mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100"
+import { WORKSPACE_LINKS } from "../../lib/workspace"
+import { BrandMark } from "../components/NavBar"
 
 export default function Login() {
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
-  const [error, setError] = useState(null)
+  const [error, setError] = useState("")
   const [loading, setLoading] = useState(false)
   const router = useRouter()
 
-  async function submit(e) {
-    e.preventDefault()
-    setError(null)
+  async function submit(event) {
+    event.preventDefault()
+    setError("")
     setLoading(true)
     try {
-      const data = await apiFetch("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ username, password }),
-      })
+      const data = await apiFetch("/api/auth/login", { method: "POST", body: JSON.stringify({ username: username.trim(), password }) })
+      const target = WORKSPACE_LINKS[data.role]?.[0].href
+      if (!target) throw new Error("Tài khoản chưa được cấp vai trò.")
       setAuth(data.access_token, { username: data.username, role: data.role })
-      router.push("/")
+      router.replace(target)
     } catch (err) {
       setError(err.message)
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   return (
-    <main className="mx-auto max-w-md px-4 py-20">
-      <form onSubmit={submit} className="glass-card p-7 animate-fade-up">
-        <span className="mb-3 grid h-12 w-12 place-items-center rounded-2xl bg-gradient-to-br from-teal-500 to-indigo-500 text-white">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-6 w-6"><rect x="3" y="11" width="18" height="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" /></svg>
-        </span>
-        <h1 className="text-2xl font-extrabold text-slate-900">Đăng nhập <span className="gradient-text">DermaMLOps</span></h1>
-        <p className="mb-5 mt-1 text-sm text-slate-500">Nhập tài khoản để sử dụng hệ thống.</p>
-
-        <label className="block">
-          <span className="text-xs font-semibold text-slate-500">Tài khoản</span>
-          <input value={username} onChange={(e) => setUsername(e.target.value)} className={FIELD} autoFocus />
-        </label>
-        <label className="mt-3 block">
-          <span className="text-xs font-semibold text-slate-500">Mật khẩu</span>
-          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className={FIELD} />
-        </label>
-
-        <button type="submit" disabled={loading || !username || !password} className="btn-grad mt-5 w-full py-2.5">
-          {loading ? "Đang đăng nhập..." : "Đăng nhập"}
-        </button>
-        {error && <p className="mt-3 text-sm font-medium text-rose-600">{error}</p>}
-        <p className="mt-4 text-center text-xs text-slate-400">Demo: <b>admin/admin123</b> · <b>doctor/doctor123</b></p>
-      </form>
+    <main className="workspace grid min-h-[72vh] place-items-center py-8">
+      <section className="panel w-full max-w-sm" aria-label="Đăng nhập DermaMLOps">
+        <div className="flex items-center gap-3 border-b border-slate-200 bg-slate-50 px-5 py-4">
+          <BrandMark />
+          <p className="text-base font-bold tracking-tight text-slate-950">DermaMLOps</p>
+        </div>
+        <form onSubmit={submit} className="p-5">
+          <h1 className="mb-4 text-xl font-bold tracking-tight text-slate-950">Đăng nhập</h1>
+          <label className="block text-sm font-semibold text-slate-700">
+            Tài khoản
+            <input value={username} onChange={(event) => setUsername(event.target.value)} className="field mt-1"
+                   autoComplete="username" required />
+          </label>
+          <label className="mt-4 block text-sm font-semibold text-slate-700">
+            Mật khẩu
+            <input type="password" value={password} onChange={(event) => setPassword(event.target.value)}
+                   className="field mt-1" autoComplete="current-password" required />
+          </label>
+          <button type="submit" disabled={loading || !username.trim() || !password} className="btn-primary mt-5 w-full">
+            {loading ? "Đang đăng nhập…" : "Đăng nhập"}
+          </button>
+          {error && <p role="alert" className="mt-3 rounded-md border border-rose-200 bg-rose-50 p-2 text-sm text-rose-800">{error}</p>}
+        </form>
+      </section>
     </main>
   )
 }

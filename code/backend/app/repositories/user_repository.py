@@ -15,17 +15,25 @@ DEFAULT_USERS = [
 def get_user(username):
     with pool.connection() as conn:
         return conn.execute(
-            "SELECT username, password_hash, role FROM users WHERE username = %s", (username,)
+            "SELECT id, username, password_hash, role, auth_version FROM users WHERE username = %s", (username,)
+        ).fetchone()
+
+
+def get_session_user(user_id):
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT id, username, role, auth_version FROM users WHERE id = %s", (user_id,),
         ).fetchone()
 
 
 def create_user(username, password, role):
     with pool.connection() as conn:
-        conn.execute(
+        result = conn.execute(
             "INSERT INTO users (username, password_hash, role) VALUES (%s, %s, %s) "
             "ON CONFLICT (username) DO NOTHING",
             (username, auth_service.hash_password(password), role),
         )
+        return result.rowcount > 0
 
 
 def list_users():
@@ -36,15 +44,10 @@ def list_users():
     return [dict(r) for r in rows]
 
 
-def count_admins():
-    with pool.connection() as conn:
-        return conn.execute("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").fetchone()["n"]
-
-
 def set_password(username, password):
     with pool.connection() as conn:
         cur = conn.execute(
-            "UPDATE users SET password_hash = %s WHERE username = %s",
+            "UPDATE users SET password_hash = %s, auth_version = auth_version + 1 WHERE username = %s",
             (auth_service.hash_password(password), username),
         )
         return cur.rowcount > 0
@@ -52,8 +55,16 @@ def set_password(username, password):
 
 def delete_user(username):
     with pool.connection() as conn:
-        cur = conn.execute("DELETE FROM users WHERE username = %s", (username,))
-        return cur.rowcount > 0
+        conn.execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+        target = conn.execute("SELECT role FROM users WHERE username = %s", (username,)).fetchone()
+        if target is None:
+            return "missing"
+        if target["role"] == "admin":
+            total = conn.execute("SELECT count(*) AS total FROM users WHERE role = 'admin'").fetchone()["total"]
+            if total <= 1:
+                return "last_admin"
+        conn.execute("DELETE FROM users WHERE username = %s", (username,))
+        return "deleted"
 
 
 def seed_users():

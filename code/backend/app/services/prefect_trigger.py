@@ -22,4 +22,6 @@ def trigger_retraining(trigger_reason="manual"):
         f"/deployments/{deployment_id}/create_flow_run",
         {"parameters": {"trigger_reason": trigger_reason}},
     )
-    return {"flow_run_id": run.get("id"), "name": run.get("name")}
+    if not run.get("id"):
+        raise RuntimeError("Prefect chưa trả mã flow run")
+    return {"flow_run_id": run["id"], "name": run.get("name")}

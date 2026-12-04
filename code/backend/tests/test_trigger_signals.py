@@ -1,4 +1,7 @@
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from app.repositories import monitoring_repository, review_repository
 from app.services import auto_trigger
@@ -19,13 +22,13 @@ TRIG = {
 
 def test_s1_fires_when_enough_reviews(monkeypatch):
     monkeypatch.setattr(review_repository, "count_uningested_reviews", lambda: 150)
-    fired, _ = auto_trigger._signal_reviewed_data(TRIG, None)
+    fired, _ = auto_trigger._signal_reviewed_data(TRIG)
     assert fired is True
 
 
 def test_s1_not_fire_when_few_reviews(monkeypatch):
     monkeypatch.setattr(review_repository, "count_uningested_reviews", lambda: 5)
-    fired, _ = auto_trigger._signal_reviewed_data(TRIG, None)
+    fired, _ = auto_trigger._signal_reviewed_data(TRIG)
     assert fired is False
 
 
@@ -75,3 +78,49 @@ def test_cooldown_ok_after_interval():
 
 def test_cooldown_ok_when_never_retrained():
     assert auto_trigger._cooldown_ok(TRIG, None) is True
+
+
+@pytest.fixture
+def auto_state(monkeypatch):
+    state = {}
+    signals = []
+    monkeypatch.setattr(auto_trigger.ingest_service, "workspace_lease", lambda: nullcontext(True))
+    monkeypatch.setattr(auto_trigger.config_repository, "get_config", lambda: {
+        "auto_trigger_enabled": True, "trigger": {**TRIG, "cooldown_minutes": 0},
+    })
+    monkeypatch.setattr(auto_trigger.config_repository, "get_value", state.get)
+    monkeypatch.setattr(auto_trigger.config_repository, "set_config", lambda value, *, key, updated_by: state.update({key: value}))
+    monkeypatch.setattr(auto_trigger.run_repository, "last_auto_trigger_reason", lambda: "")
+    monkeypatch.setattr(auto_trigger.run_repository, "last_triggered_at", lambda: None)
+    monkeypatch.setattr(auto_trigger, "_assess", lambda _: (signals.copy(), {}))
+    return state, signals
+
+
+def test_sustained_signal_waits_for_reset_but_another_signal_can_fire(auto_state):
+    _, signals = auto_state
+    signals[:] = ["S2"]
+    assert auto_trigger.evaluate()[0] == ["S2"]
+    assert auto_trigger.status()["waiting_for_reset"] == ["S2"]
+    assert auto_trigger.evaluate()[0] == []
+    signals[:] = ["S2", "S3"]
+    assert auto_trigger.evaluate()[0] == ["S3"]
+    signals[:] = ["S3"]
+    assert auto_trigger.evaluate()[0] == []
+    signals[:] = ["S2", "S3"]
+    assert auto_trigger.evaluate()[0] == ["S2"]
+
+
+def test_existing_auto_run_latches_its_signals_on_upgrade(auto_state, monkeypatch):
+    state, signals = auto_state
+    signals[:] = ["S2", "S3"]
+    monkeypatch.setattr(auto_trigger.run_repository, "last_auto_trigger_reason", lambda: "S2+S3")
+    assert auto_trigger.evaluate()[0] == []
+    assert state[auto_trigger.STATE_KEY]["signals"] == ["S2", "S3"]
+
+
+def test_busy_workspace_keeps_signal_available(auto_state, monkeypatch):
+    state, signals = auto_state
+    signals[:] = ["S1"]
+    monkeypatch.setattr(auto_trigger.ingest_service, "workspace_lease", lambda: nullcontext(False))
+    assert auto_trigger.evaluate()[0] == []
+    assert state == {}

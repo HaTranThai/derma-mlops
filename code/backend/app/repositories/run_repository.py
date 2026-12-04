@@ -36,3 +36,13 @@ def last_triggered_at():
     with pool.connection() as conn:
         row = conn.execute("SELECT max(triggered_at) AS t FROM retraining_runs").fetchone()
     return row["t"]
+
+
+def last_auto_trigger_reason():
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT trigger_reason FROM retraining_runs "
+            "WHERE trigger_reason IN ('S1', 'S2', 'S3', 'S1+S2', 'S1+S3', 'S2+S3', 'S1+S2+S3') "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return row["trigger_reason"] if row else ""

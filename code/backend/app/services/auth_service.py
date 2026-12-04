@@ -17,12 +17,15 @@ def verify_password(password, password_hash):
         return False
 
 
-def create_access_token(username, role):
+def create_access_token(username, role, user_id=None, auth_version=None):
     payload = {
         "sub": username,
         "role": role,
         "exp": datetime.now(timezone.utc) + timedelta(minutes=settings.JWT_EXPIRE_MINUTES),
     }
+    if user_id is not None:
+        payload["uid"] = user_id
+        payload["rev"] = auth_version
     return jwt.encode(payload, settings.JWT_SECRET, algorithm="HS256")
 
 

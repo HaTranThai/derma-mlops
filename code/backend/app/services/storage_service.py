@@ -33,6 +33,9 @@ class StorageService:
             content_type=content_type,
         )
 
+    def remove_image(self, key):
+        self.client.remove_object(self.bucket, key)
+
     def get_object(self, key):
         response = self.client.get_object(self.bucket, key)
         try:

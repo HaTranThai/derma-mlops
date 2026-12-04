@@ -1,45 +1,102 @@
-@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap");
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
   body {
-    @apply min-h-screen font-sans text-slate-700 antialiased;
-    background:
-      radial-gradient(45rem 45rem at 6% -10%, rgba(45, 212, 191, 0.18), transparent 60%),
-      radial-gradient(42rem 42rem at 100% 0%, rgba(129, 140, 248, 0.16), transparent 55%),
-      radial-gradient(46rem 34rem at 50% 120%, rgba(56, 189, 248, 0.12), transparent 60%),
-      linear-gradient(180deg, #f6fafb, #eef2f7);
-    background-attachment: fixed;
+    @apply min-h-screen bg-slate-50 font-sans text-slate-700 antialiased;
+  }
+
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-accent-700;
   }
 }
 
 @layer components {
-  .glass-card {
-    @apply rounded-3xl border border-white/70 bg-white/70 shadow-xl shadow-cyan-900/5 backdrop-blur-xl;
+  .workspace {
+    @apply mx-auto w-full max-w-6xl px-4 sm:px-6;
   }
-  .gradient-text {
-    @apply bg-gradient-to-r from-teal-500 via-cyan-500 to-indigo-500 bg-clip-text text-transparent;
-  }
-  .btn-grad {
-    @apply inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-teal-500 via-cyan-500 to-indigo-500 bg-[length:200%_auto] px-5 py-2.5 font-semibold text-white shadow-lg shadow-cyan-500/30 transition duration-300 hover:bg-right hover:shadow-glow active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none;
-  }
-  .btn-soft {
-    @apply inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white/70 px-4 py-2 font-medium text-slate-600 backdrop-blur transition hover:border-cyan-300 hover:text-cyan-700 hover:shadow-md;
-  }
-  .chip {
-    @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold;
-  }
-}
 
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-::-webkit-scrollbar-thumb {
-  @apply rounded-full bg-slate-300;
-}
-::-webkit-scrollbar-thumb:hover {
-  @apply bg-slate-400;
+  .page-heading {
+    @apply mb-5 flex flex-wrap items-end justify-between gap-3 border-b border-slate-200 pb-4;
+  }
+
+  .page-title {
+    @apply text-2xl font-bold leading-tight tracking-tight text-slate-950 sm:text-[1.75rem];
+  }
+
+  .section-title {
+    @apply text-base font-bold text-slate-900;
+  }
+
+  .panel {
+    @apply rounded-md border border-slate-200 bg-white;
+  }
+
+  .btn-primary,
+  .btn-secondary {
+    @apply inline-flex min-h-9 items-center justify-center gap-2 rounded-md border px-3 py-1.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply border-accent-700 bg-accent-700 text-white hover:border-accent-800 hover:bg-accent-800;
+  }
+
+  .btn-secondary {
+    @apply border-slate-300 bg-white text-slate-700 hover:border-accent-600 hover:bg-accent-50 hover:text-accent-800;
+  }
+
+  .field {
+    @apply min-h-9 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 placeholder:text-slate-500 focus:border-accent-700;
+  }
+
+  .chip {
+    @apply inline-flex w-fit max-w-full items-center gap-1.5 rounded border px-2 py-0.5 text-xs font-semibold leading-5;
+  }
+
+  .badge-neutral {
+    @apply border-slate-200 bg-slate-50 text-slate-700;
+  }
+
+  .badge-info {
+    @apply border-accent-100 bg-accent-50 text-accent-800;
+  }
+
+  .badge-warning {
+    @apply border-amber-200 bg-amber-50 text-amber-900;
+  }
+
+  .badge-success {
+    @apply border-emerald-200 bg-emerald-50 text-emerald-900;
+  }
+
+  .workspace-nav {
+    @apply inline-flex min-h-9 items-center whitespace-nowrap rounded-md border border-transparent px-2.5 py-1.5 text-sm font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-950;
+  }
+
+  .workspace-nav[aria-current="page"],
+  .workspace-nav[aria-pressed="true"] {
+    @apply border-accent-100 bg-accent-50 text-accent-800;
+  }
+
+  .skip-link {
+    @apply fixed left-3 top-3 z-50 -translate-y-24 rounded-md bg-white px-4 py-2 text-sm font-bold focus:translate-y-0;
+  }
+
+  .data-table th {
+    @apply border-b border-slate-300 bg-slate-50 font-semibold text-slate-700;
+  }
+
+  .data-table :is(th, td) {
+    @apply px-2;
+  }
+
+  @media (pointer: coarse) {
+    .btn-primary,
+    .btn-secondary,
+    .field,
+    .workspace-nav {
+      min-height: 2.75rem;
+    }
+  }
 }

@@ -1,9 +1,13 @@
 import logging
 import os
 import platform
-import resource
 import tempfile
 import time
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 import mlflow
 import numpy as np
@@ -123,7 +127,7 @@ def _current_rss_mb():
             resident_pages = int(handle.read().split()[1])
         return resident_pages * os.sysconf("SC_PAGE_SIZE") / 1024**2
     except (OSError, ValueError, IndexError):
-        return 0.0
+        return None
 
 
 def _benchmark_model(model, image_size, device, warmup=5, runs=30):
@@ -263,7 +267,7 @@ def _evaluate(model, loader, device, num_classes, mel_index):
     return {"accuracy": round(accuracy, 4), "macro_f1": round(macro_f1, 4), "melanoma_recall": round(melanoma_recall, 4)}
 
 
-def _eval_transform(image_size):
+def _eval_transform(image_size, mean=IMAGENET_MEAN, std=IMAGENET_STD):
     return transforms.Compose([
         transforms.Resize(
             (image_size, image_size),
@@ -271,7 +275,7 @@ def _eval_transform(image_size):
             antialias=True,
         ),
         transforms.ToTensor(),
-        transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        transforms.Normalize(mean, std),
     ])
 
 
@@ -290,8 +294,11 @@ def evaluate_checkpoint_on_val(checkpoint, batch_size=32):
     val_classes, raw_val = _index_dataset(val_root)
     name_to_idx = {c: i for i, c in enumerate(classes)}
     val_samples = [(p, name_to_idx[val_classes[lab]]) for p, lab in raw_val if val_classes[lab] in name_to_idx]
-    mel_index = classes.index("mel") if "mel" in classes else 0
-    loader = DataLoader(_LesionDataset(val_samples, _eval_transform(image_size)), batch_size=batch_size, shuffle=False)
+    if set(val_classes) != set(classes) or {label for _, label in val_samples} != set(range(len(classes))) or "mel" not in classes:
+        raise ValueError("Tập validation cần đủ ảnh của tất cả lớp trong checkpoint")
+    mel_index = classes.index("mel")
+    transform = _eval_transform(image_size, checkpoint["mean"], checkpoint["std"])
+    loader = DataLoader(_LesionDataset(val_samples, transform), batch_size=batch_size, shuffle=False)
     metrics = _evaluate(model, loader, device, len(classes), mel_index)
     metrics.update(_model_profile(model))
     metrics.update(_benchmark_model(model, image_size, device))
@@ -305,7 +312,7 @@ def _train_one(arch, train_loader, val_loader, n_train, n_val, classes, mel_inde
                benchmark_runs=30, system_profile=None):
     logger.warning("=== Train kien truc [%s] (tag=%s) ===", arch, tag)
     total_started = time.perf_counter()
-    usage_before = resource.getrusage(resource.RUSAGE_SELF)
+    cpu_started = time.process_time()
     rss_before = _current_rss_mb()
     torch.manual_seed(seed)
     device = torch.device("cpu")
@@ -339,10 +346,12 @@ def _train_one(arch, train_loader, val_loader, n_train, n_val, classes, mel_inde
         "train_seconds": round(train_seconds, 3),
         "eval_seconds": round(eval_seconds, 3),
         "train_images_per_sec": round((n_train * epochs) / train_seconds, 2) if train_seconds else 0.0,
-        "process_rss_before_mb": round(rss_before, 1),
-        "process_rss_after_mb": round(_current_rss_mb(), 1),
-        "process_peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
     })
+    rss_values = {"process_rss_before_mb": rss_before, "process_rss_after_mb": _current_rss_mb()}
+    if resource is not None:
+        divisor = 1024**2 if platform.system() == "Darwin" else 1024
+        rss_values["process_peak_rss_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor
+    metrics.update({key: round(value, 1) for key, value in rss_values.items() if value is not None})
 
     mlflow.set_tracking_uri(settings.MLFLOW_TRACKING_URI)
     mlflow.set_experiment(settings.MLFLOW_EXPERIMENT)
@@ -359,11 +368,7 @@ def _train_one(arch, train_loader, val_loader, n_train, n_val, classes, mel_inde
             std=IMAGENET_STD,
         ), ckpt_path)
         total_seconds = time.perf_counter() - total_started
-        usage_after = resource.getrusage(resource.RUSAGE_SELF)
-        cpu_seconds = (
-            usage_after.ru_utime + usage_after.ru_stime
-            - usage_before.ru_utime - usage_before.ru_stime
-        )
+        cpu_seconds = time.process_time() - cpu_started
         logical_cpus = max(1, int((system_profile or {}).get("logical_cpu_count", 1)))
         metrics["checkpoint_size_mb"] = round(os.path.getsize(ckpt_path) / 1024**2, 3)
         metrics["total_run_seconds"] = round(total_seconds, 3)

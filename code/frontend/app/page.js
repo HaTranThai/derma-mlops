@@ -1,259 +1,222 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import Link from "next/link"
+import { useEffect, useRef, useState } from "react"
 
-import Lightbox from "./components/Lightbox"
 import { apiFetch } from "../lib/api"
+import { labelName } from "../lib/workspace"
+import { useWorkspaceUser } from "./components/AuthGate"
+import Lightbox from "./components/Lightbox"
+import ReviewLabelForm, { ConfirmedLabel } from "./components/ReviewLabelForm"
 
-const CLASS_NAMES = {
-  nv: "Nốt ruồi sắc tố (Melanocytic nevi)",
-  mel: "U hắc tố (Melanoma)",
-  bkl: "Dày sừng lành tính (Benign keratosis)",
-  bcc: "Ung thư biểu mô tế bào đáy (Basal cell carcinoma)",
-  akiec: "Dày sừng ánh sáng / tiền ung thư (Actinic keratoses)",
-  vasc: "Tổn thương mạch máu (Vascular lesions)",
-  df: "U xơ da (Dermatofibroma)",
-}
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"]
+const MAX_FILE_BYTES = 15 * 1024 * 1024
 
-// Mức quan tâm theo lớp — chỉ để tô màu tham khảo, không phải kết luận y khoa.
-const RISK = {
-  mel: { tone: "rose", label: "Cần chú ý" },
-  bcc: { tone: "rose", label: "Cần chú ý" },
-  akiec: { tone: "amber", label: "Theo dõi" },
-  bkl: { tone: "emerald", label: "Lành tính" },
-  nv: { tone: "emerald", label: "Lành tính" },
-  df: { tone: "emerald", label: "Lành tính" },
-  vasc: { tone: "emerald", label: "Lành tính" },
-}
-
-const TONE = {
-  rose: "from-rose-500 to-pink-500 text-rose-600 bg-rose-50 ring-rose-200",
-  amber: "from-amber-500 to-orange-500 text-amber-600 bg-amber-50 ring-amber-200",
-  emerald: "from-emerald-500 to-teal-500 text-emerald-600 bg-emerald-50 ring-emerald-200",
-}
-
-const DISCLAIMER =
-  "Lưu ý: Kết quả chỉ mang tính tham khảo và không thay thế chẩn đoán của bác sĩ chuyên khoa. Nếu tổn thương da có dấu hiệu bất thường, vui lòng đến cơ sở y tế để được kiểm tra."
-
-export default function Home() {
+export default function Prediction() {
+  const user = useWorkspaceUser()
+  const isNurse = user?.role === "nurse"
+  const isDoctor = user?.role === "doctor"
+  const input = useRef(null)
   const [health, setHealth] = useState(null)
   const [file, setFile] = useState(null)
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState(null)
-  const [error, setError] = useState(null)
+  const [confirmation, setConfirmation] = useState(null)
+  const [error, setError] = useState("")
   const [lightbox, setLightbox] = useState(null)
 
   useEffect(() => {
-    apiFetch("/api/health")
-      .then(setHealth)
-      .catch(() => setHealth({ status: "unreachable", model_version: "none" }))
+    let active = true
+    function check() {
+      apiFetch("/api/health").then((status) => { if (active) setHealth(status) })
+        .catch(() => { if (active) setHealth({ status: "offline" }) })
+    }
+    check()
+    const interval = window.setInterval(check, 15000)
+    return () => { active = false; window.clearInterval(interval) }
   }, [])
 
-  function onSelect(e) {
-    const f = e.target.files?.[0]
-    if (!f) return
-    setFile(f)
-    setPreview(URL.createObjectURL(f))
+  useEffect(() => {
+    if (!file) return
+    const url = URL.createObjectURL(file)
+    setPreview(url)
+    return () => URL.revokeObjectURL(url)
+  }, [file])
+
+  function choose(selected) {
+    if (loading) return
+    setPreview(null)
     setResult(null)
-    setError(null)
+    setConfirmation(null)
+    setError("")
+    if (!selected) {
+      setFile(null)
+      return
+    }
+    if (!IMAGE_TYPES.includes(selected.type) || selected.size > MAX_FILE_BYTES || selected.size === 0) {
+      setFile(null)
+      setError("Chọn ảnh JPEG, PNG hoặc WebP có dung lượng từ 1 byte đến 15 MB.")
+      return
+    }
+    setFile(selected)
   }
 
-  async function onPredict() {
-    if (!file) return
+  async function predict(event) {
+    event.preventDefault()
+    if (!file || loading) return
     setLoading(true)
-    setError(null)
+    setError("")
     setResult(null)
+    setConfirmation(null)
     try {
-      const fd = new FormData()
-      fd.append("file", file)
-      const data = await apiFetch("/api/predict", { method: "POST", body: fd })
-      setResult(data)
+      const form = new FormData()
+      form.append("file", file)
+      setResult(await apiFetch("/api/predict", { method: "POST", body: form }))
     } catch (err) {
       setError(err.message)
+    } finally {
+      setLoading(false)
     }
-    setLoading(false)
   }
 
-  const healthy = health?.status === "ok"
-  const risk = result ? RISK[result.predicted_class] || RISK.nv : null
-  const tone = risk ? TONE[risk.tone] : TONE.emerald
+  async function readCurrentLabel(message) {
+    try {
+      const params = new URLSearchParams({ q: result.prediction_id, limit: 1 })
+      const page = await apiFetch(`/api/predictions?${params}`)
+      const saved = page.items.find((item) => item.prediction_id === result.prediction_id)
+      if (saved?.review_status === "reviewed") setConfirmation(saved)
+      else setError(message)
+    } catch {
+      setError(message)
+    }
+  }
+
+  const online = health?.status === "ok"
+  const heatmap = result?.gradcam_base64 ? `data:image/png;base64,${result.gradcam_base64}` : null
 
   return (
-    <main className="mx-auto max-w-6xl px-4 py-10">
-      <header className="mb-8 animate-fade-up">
-        <span className="chip bg-teal-50 text-teal-700 ring-1 ring-teal-100">
-          <span className="relative flex h-2 w-2">
-            <span className="absolute inline-flex h-full w-full animate-pulse-ring rounded-full bg-teal-400" />
-            <span className="relative inline-flex h-2 w-2 rounded-full bg-teal-500" />
+    <main className="workspace py-5 sm:py-7">
+      <header className="page-heading">
+        <div>
+          <h1 className="page-title">{isNurse ? "Tiếp nhận ảnh" : "Dự đoán ảnh tổn thương"}</h1>
+          <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
+            {isNurse ? "Tải ảnh soi da để tạo hồ sơ. Hồ sơ đã lưu sẽ tự xuất hiện trong danh sách duyệt của bác sĩ."
+              : isDoctor ? "Phân tích ảnh soi da, đối chiếu ảnh gốc và xác nhận nhãn ngay trên kết quả."
+              : "Kiểm tra mô hình đang phục vụ bằng ảnh soi da."}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span role="status" className={`chip ${online ? "badge-success" : "badge-neutral"}`}>
+            <span className={`h-2 w-2 rounded-full ${online ? "bg-emerald-600" : "bg-slate-500"}`} aria-hidden="true" />
+            {health ? online ? "Mô hình sẵn sàng" : "Mô hình chưa sẵn sàng" : "Đang kiểm tra mô hình"}
           </span>
-          AI Dermoscopy · MLOps
-        </span>
-        <h1 className="mt-3 text-3xl font-extrabold tracking-tight text-slate-900 sm:text-4xl">
-          Phân loại <span className="gradient-text">tổn thương da</span> từ ảnh dermoscopy
-        </h1>
-        <div className="mt-3 flex items-center gap-2 text-sm">
-          <span className={`h-2.5 w-2.5 rounded-full ${healthy ? "bg-emerald-500" : "bg-rose-500"} ${healthy ? "shadow-[0_0_0_4px_rgba(16,185,129,.15)]" : ""}`} />
-          <span className="text-slate-500">
-            {healthy ? `Model đang phục vụ · ${health.model_version}` : "API hoặc model chưa sẵn sàng"}
-          </span>
+          <Link href={isDoctor ? "/review" : "/history"} className="btn-secondary text-sm">
+            {isDoctor ? "Mở danh sách duyệt" : isNurse ? "Hồ sơ của tôi" : "Lịch sử dự đoán"}
+          </Link>
         </div>
       </header>
 
-      <div className="grid gap-6 md:grid-cols-2">
-        <section className="glass-card animate-fade-up p-6">
-          <h2 className="mb-4 flex items-center gap-2 font-bold text-slate-900">
-            <span className="grid h-7 w-7 place-items-center rounded-xl bg-gradient-to-br from-teal-500 to-cyan-500 text-white">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4">
-                <path d="M12 16V4m0 0L8 8m4-4 4 4" /><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
-              </svg>
-            </span>
-            Ảnh đầu vào
-          </h2>
-          <label className="group flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-cyan-200 bg-cyan-50/40 px-4 py-10 text-center transition hover:border-cyan-400 hover:bg-cyan-50">
-            <input type="file" accept="image/*" className="hidden" onChange={onSelect} />
-            <span className="mb-2 grid h-12 w-12 place-items-center rounded-2xl bg-white text-cyan-500 shadow-sm transition group-hover:scale-110">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-6 w-6">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="M17 8l-5-5-5 5" /><path d="M12 3v12" />
-              </svg>
-            </span>
-            <span className="text-sm font-medium text-slate-600">
-              {file ? file.name : "Bấm để chọn ảnh dermoscopy"}
-            </span>
-            <span className="mt-1 text-xs text-slate-400">JPG / PNG</span>
-          </label>
-
-          {preview && (
-            <img
-              src={preview}
-              alt="preview"
-              onClick={() => setLightbox(preview)}
-              className="mt-4 w-full cursor-pointer rounded-2xl border border-white object-cover shadow-md transition hover:opacity-90"
-            />
-          )}
-
-          <button onClick={onPredict} disabled={!file || loading} className="btn-grad mt-5 w-full py-3 text-base">
-            {loading ? (
-              <>
-                <span className="h-4 w-4 animate-spin-slow rounded-full border-2 border-white/40 border-t-white" />
-                Đang phân tích...
-              </>
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
+        <section className="panel min-w-0 p-4 sm:p-5" aria-labelledby="input-title">
+          <h2 id="input-title" className="section-title">Ảnh đầu vào</h2>
+          <form className="mt-4" onSubmit={predict}>
+            <input ref={input} type="file" hidden accept={IMAGE_TYPES.join(",")} onChange={(event) => {
+              if (event.target.files?.[0]) choose(event.target.files[0])
+              event.target.value = ""
+            }} />
+            {preview ? (
+              <button type="button" className="grid aspect-[4/3] w-full place-items-center overflow-hidden rounded-md border border-slate-200 bg-slate-100"
+                      onClick={() => setLightbox({ src: preview, title: "Ảnh đầu vào" })} aria-label="Phóng to ảnh đầu vào">
+                <img src={preview} alt="Ảnh soi da đã chọn" className="h-full max-h-72 w-full object-contain" />
+              </button>
             ) : (
-              <>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" className="h-5 w-5">
-                  <path d="m21 21-4.3-4.3" /><circle cx="11" cy="11" r="7" />
-                </svg>
-                Dự đoán
-              </>
+              <button type="button" onClick={() => input.current.click()}
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={(event) => { event.preventDefault(); choose(event.dataTransfer.files[0]) }}
+                className="flex min-h-44 w-full flex-col items-center justify-center gap-2 rounded-md border border-dashed border-slate-300 bg-slate-50 px-4 py-4 text-center hover:bg-accent-50">
+                <span className="grid h-10 w-10 place-items-center rounded-lg bg-white text-accent-800" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-5 w-5"><path d="M12 16V4m-5 5 5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" /></svg>
+                </span>
+                <span className="text-sm font-bold text-accent-800">Chọn hoặc kéo ảnh vào đây</span>
+                <span className="text-xs text-slate-600">JPEG, PNG hoặc WebP · Tối đa 15 MB</span>
+              </button>
             )}
-          </button>
+            {file && <p title={file.name} className="mt-2 truncate text-xs text-slate-600">{file.name}</p>}
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button type="submit" className="btn-primary flex-1 text-sm" disabled={!file || loading}>
+                {loading ? "Đang phân tích và lưu…" : isNurse ? "Gửi ảnh để dự đoán" : "Chạy dự đoán"}
+              </button>
+              {file && <button type="button" className="btn-secondary text-sm" disabled={loading} onClick={() => input.current.click()}>Đổi ảnh</button>}
+            </div>
+          </form>
+          {error && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
         </section>
 
-        <section className="glass-card animate-fade-up p-6">
-          <h2 className="mb-4 flex items-center gap-2 font-bold text-slate-900">
-            <span className="grid h-7 w-7 place-items-center rounded-xl bg-gradient-to-br from-violet-500 to-indigo-500 text-white">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4">
-                <circle cx="12" cy="12" r="3" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2" />
-              </svg>
-            </span>
-            Grad-CAM <span className="text-xs font-normal text-slate-400">vùng model chú ý</span>
-          </h2>
-          {result?.gradcam_base64 ? (
-            <img
-              src={`data:image/png;base64,${result.gradcam_base64}`}
-              alt="grad-cam"
-              onClick={() => setLightbox(`data:image/png;base64,${result.gradcam_base64}`)}
-              className="w-full cursor-pointer rounded-2xl border border-white shadow-md transition hover:opacity-90"
-            />
-          ) : (
-            <div className="flex h-56 items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 text-center text-sm text-slate-400">
-              Bản đồ nhiệt sẽ hiện ở đây<br />sau khi dự đoán
+        <section className="panel min-w-0 p-4 sm:p-5" aria-labelledby="result-title" aria-live="polite">
+          <h2 id="result-title" className="section-title">{isNurse ? "Trạng thái hồ sơ" : "Kết quả phân tích"}</h2>
+          {!result && <div className="mt-4 flex min-h-48 items-center justify-center rounded-md border border-slate-200 bg-slate-50 p-5 text-center text-sm text-slate-600">
+            {loading ? "Đang xử lý ảnh và lưu hồ sơ…" : "Kết quả sẽ xuất hiện sau khi ảnh được xử lý."}
+          </div>}
+          {result && <div className="mt-4 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-600">Mã dự đoán</p>
+                <p className="mt-1 break-all font-mono text-sm font-bold text-slate-950">{result.prediction_id}</p>
+              </div>
+              <span className={`chip ${confirmation ? "badge-success" : "badge-warning"}`}>
+                {confirmation ? "Đã xác nhận" : "Chờ bác sĩ xác nhận"}
+              </span>
             </div>
-          )}
+            {isNurse ? (
+              <div>
+                <p className="text-sm text-slate-700">Ảnh đã được lưu và chuyển vào danh sách duyệt của bác sĩ. Bạn có thể xem nhãn đã xác nhận trong hồ sơ của mình.</p>
+                <Link className="btn-secondary mt-3 text-sm" href="/history">Theo dõi hồ sơ</Link>
+              </div>
+            ) : (
+              <>
+                <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)]">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-600">Nhãn AI gợi ý</p>
+                    <h3 className="mt-1 text-xl font-bold leading-tight text-slate-950">{labelName(result.predicted_class)}</h3>
+                    <p className="mt-1 text-sm text-slate-600">Độ tin cậy {(result.confidence * 100).toFixed(1)}%</p>
+                    {result.is_low_confidence && <span className="chip badge-warning mt-2">Tin cậy thấp</span>}
+                    <div className="mt-4 space-y-2" aria-label="Các nhãn AI xếp hạng cao nhất">
+                      {result.top_k.map((entry) => (
+                        <div key={entry.class} className="flex items-center justify-between gap-3 text-sm">
+                          <span className="text-slate-700">{labelName(entry.class)}</span>
+                          <span className="shrink-0 font-semibold tabular-nums text-slate-900">{(entry.probability * 100).toFixed(1)}%</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  {heatmap && <div>
+                    <p className="mb-2 text-xs font-semibold text-slate-700">Vùng ảnh ảnh hưởng đến dự đoán</p>
+                    <button type="button" onClick={() => setLightbox({ src: heatmap, title: "Bản đồ Grad-CAM" })}
+                            className="block aspect-square max-h-44 w-full overflow-hidden rounded-md border border-slate-200 bg-slate-100"
+                            aria-label="Phóng to vùng Grad-CAM">
+                      <img alt="Bản đồ Grad-CAM" src={heatmap} className="h-full w-full object-contain" />
+                    </button>
+                  </div>}
+                </div>
+                {isDoctor && (confirmation
+                  ? <ConfirmedLabel item={confirmation} />
+                  : <ReviewLabelForm key={result.prediction_id} item={result} onConfirmed={setConfirmation} onConflict={readCurrentLabel} />)}
+                <details className="rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-600">
+                  <summary className="cursor-pointer font-semibold text-slate-800">Thông tin kỹ thuật</summary>
+                  <dl className="mt-2 grid gap-1 text-xs">
+                    <div><dt className="inline font-semibold">Mô hình </dt><dd className="inline break-all">{result.model_version}</dd></div>
+                    <div><dt className="inline font-semibold">Dữ liệu </dt><dd className="inline break-all">{result.data_version}</dd></div>
+                    <div><dt className="inline font-semibold">Suy luận </dt><dd className="inline">{result.latency_ms} ms</dd></div>
+                  </dl>
+                </details>
+              </>
+            )}
+          </div>}
         </section>
       </div>
 
-      {error && (
-        <div className="mt-6 flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700">
-          {error}
-        </div>
-      )}
-
-      {result && (
-        <section className="glass-card mt-6 animate-fade-up p-6">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div className={`rounded-2xl bg-gradient-to-br ${tone.split(" ").slice(0, 2).join(" ")} p-[1.5px]`}>
-              <div className="rounded-2xl bg-white p-4">
-                <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Lớp dự đoán</div>
-                <div className="mt-1 flex items-center gap-2">
-                  <span className="text-2xl font-extrabold text-slate-900">{result.predicted_class}</span>
-                  <span className={`chip ring-1 ${tone.split(" ").slice(2).join(" ")}`}>{risk.label}</span>
-                </div>
-                <div className="mt-1 text-xs text-slate-500">{CLASS_NAMES[result.predicted_class] || ""}</div>
-              </div>
-            </div>
-            <div className="rounded-2xl border border-slate-100 bg-gradient-to-br from-cyan-50 to-white p-4">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Độ tin cậy</div>
-              <div className="mt-1 text-2xl font-extrabold gradient-text">{(result.confidence * 100).toFixed(1)}%</div>
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                <div className="h-full rounded-full bg-gradient-to-r from-teal-500 to-indigo-500" style={{ width: `${Math.min(result.confidence * 100, 100)}%` }} />
-              </div>
-            </div>
-            <div className="rounded-2xl border border-slate-100 bg-gradient-to-br from-indigo-50 to-white p-4">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Latency</div>
-              <div className="mt-1 text-2xl font-extrabold text-slate-900">{result.latency_ms}<span className="text-base font-semibold text-slate-400"> ms</span></div>
-            </div>
-            <div className="rounded-2xl border border-slate-100 bg-gradient-to-br from-violet-50 to-white p-4">
-              <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">Biên tin cậy</div>
-              <div className="mt-1 text-2xl font-extrabold text-slate-900">{(result.confidence_margin * 100).toFixed(1)}%</div>
-              <div className="mt-1 text-xs text-slate-400">entropy {result.entropy.toFixed(3)} · T={result.temperature.toFixed(2)}</div>
-            </div>
-          </div>
-
-          {result.is_low_confidence && (
-            <div className="mt-4 flex items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-800">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4 shrink-0">
-                <path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
-              </svg>
-              Độ tin cậy thấp — ảnh nên được chuyên gia xem lại.
-            </div>
-          )}
-
-          <h3 className="mb-3 mt-6 font-bold text-slate-900">Top-3 dự đoán</h3>
-          <div className="space-y-3">
-            {result.top_k?.map((item, i) => (
-              <div key={item.class}>
-                <div className="flex justify-between text-sm">
-                  <span className="font-medium text-slate-700">
-                    <span className="font-bold text-slate-900">{item.class}</span> — {CLASS_NAMES[item.class] || item.class}
-                  </span>
-                  <span className="font-semibold text-slate-500">{(item.probability * 100).toFixed(1)}%</span>
-                </div>
-                <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
-                  <div
-                    className={`h-full rounded-full bg-gradient-to-r ${i === 0 ? "from-teal-500 via-cyan-500 to-indigo-500" : "from-slate-300 to-slate-400"}`}
-                    style={{ width: `${Math.min(item.probability * 100, 100)}%` }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="mt-6 flex flex-wrap gap-2 text-xs text-slate-400">
-            <span className="rounded-lg bg-slate-100 px-2 py-1">model: {result.model_version}</span>
-            <span className="rounded-lg bg-slate-100 px-2 py-1">data: {result.data_version}</span>
-            <span className="rounded-lg bg-slate-100 px-2 py-1">{result.prediction_id}</span>
-          </div>
-          <div className="mt-3 flex items-start gap-2 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-800">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="mt-0.5 h-4 w-4 shrink-0">
-              <circle cx="12" cy="12" r="10" /><path d="M12 16v-4m0-4h.01" />
-            </svg>
-            {DISCLAIMER}
-          </div>
-        </section>
-      )}
-
-      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <Lightbox src={lightbox?.src} title={lightbox?.title} onClose={() => setLightbox(null)} />
     </main>
   )
 }

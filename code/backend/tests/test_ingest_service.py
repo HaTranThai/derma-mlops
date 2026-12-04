@@ -1,9 +1,16 @@
+from contextlib import nullcontext
 import hashlib
 import io
 
+import pytest
 from PIL import Image
 
 from app.services import ingest_service
+
+
+@pytest.fixture(autouse=True)
+def workspace(monkeypatch):
+    monkeypatch.setattr(ingest_service, "workspace_lease", lambda: nullcontext(True))
 
 
 def _image_bytes(color, image_format="JPEG"):
@@ -45,6 +52,8 @@ def test_ingest_reviews_writes_valid_image_and_marks_data_version(tmp_path, monk
 
     assert result == {
         "ingested": 1,
+        "pending": 0,
+        "blocked": False,
         "leaked": 0,
         "invalid": 0,
         "by_label": {"mel": 1},
@@ -108,3 +117,24 @@ def test_ingest_reviews_skips_services_when_queue_is_empty(monkeypatch):
     assert result["ingested"] == 0
     assert result["data_version"] == "data-v1"
     assert result["dvc"] == "skipped"
+
+
+def test_push_failure_and_storage_failure_keep_reviews_pending(tmp_path, monkeypatch):
+    dataset = tmp_path / "subset"
+    (dataset / "mel").mkdir(parents=True)
+    FakeStorage.objects = {"ready.jpg": _image_bytes("green")}
+    rows = [{"prediction_id": "pred_ready", "review_label": "mel", "image_key": "ready.jpg"},
+            {"prediction_id": "pred_missing", "review_label": "mel", "image_key": "offline.jpg"}]
+    calls = []
+    monkeypatch.setattr(ingest_service.settings, "DATASET_PATH", str(dataset))
+    monkeypatch.setattr(ingest_service, "StorageService", FakeStorage)
+    monkeypatch.setattr(ingest_service, "_holdout_hash_set", lambda: set())
+    monkeypatch.setattr(ingest_service, "_dvc_commit", lambda: (None, "push_error"))
+    monkeypatch.setattr(ingest_service.review_repository, "list_uningested_reviewed", lambda: rows)
+    monkeypatch.setattr(ingest_service.review_repository, "mark_ingested", lambda *args: calls.append(args))
+
+    result = ingest_service.ingest_reviews()
+
+    assert result["blocked"] and result["pending"] == 2
+    assert result["ingested"] == 0 and result["data_version"] is None
+    assert calls == []

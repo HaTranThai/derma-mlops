@@ -3,15 +3,17 @@ import logging
 from datetime import datetime, timezone
 
 from app.repositories import config_repository, monitoring_repository, review_repository, run_repository
-from app.services import prefect_trigger, retrain_service
+from app.services import ingest_service, retrain_service
 
 logger = logging.getLogger("auto_trigger")
 
-_last_trigger = None
+STATE_KEY = "auto_trigger_state"
 
 
-def _last_retrain_time():
-    candidates = [t for t in [run_repository.last_triggered_at(), _last_trigger] if t is not None]
+def _last_retrain_time(state):
+    dispatched_at = state.get("dispatched_at")
+    last_dispatch = datetime.fromisoformat(dispatched_at) if dispatched_at else None
+    candidates = [t for t in [run_repository.last_triggered_at(), last_dispatch] if t is not None]
     return max(candidates) if candidates else None
 
 
@@ -22,7 +24,7 @@ def _cooldown_ok(trig, last_retrain):
     return elapsed_min >= trig.get("cooldown_minutes", 2)
 
 
-def _signal_reviewed_data(trig, last_retrain):
+def _signal_reviewed_data(trig):
     threshold = trig.get("min_reviewed_images", 100)
     count = review_repository.count_uningested_reviews()
     return count >= threshold, {"uningested_reviews": count, "threshold": threshold}
@@ -57,9 +59,9 @@ def _signal_performance(trig):
     }
 
 
-def _assess(trig, last_retrain):
+def _assess(trig):
     signals = {
-        "S1": _signal_reviewed_data(trig, last_retrain),
+        "S1": _signal_reviewed_data(trig),
         "S2": _signal_drift(trig),
         "S3": _signal_performance(trig),
     }
@@ -72,43 +74,50 @@ def _assess(trig, last_retrain):
     return fired, checks
 
 
-def status():
-    config = config_repository.get_config()
+def _decision(config, state):
     trig = config.get("trigger", {})
-    last_retrain = _last_retrain_time()
-    fired, checks = _assess(trig, last_retrain)
-    cooldown_ok = _cooldown_ok(trig, last_retrain)
+    fired, checks = _assess(trig)
+    # Carry over the last automatic attempt during the first upgrade.
+    latched = state.get("signals", []) if state is not None else run_repository.last_auto_trigger_reason().split("+")
+    waiting_for_reset = [code for code in fired if code in latched]
+    ready = [code for code in fired if code not in waiting_for_reset]
+    cooldown_ok = _cooldown_ok(trig, _last_retrain_time(state or {}))
     enabled = bool(config.get("auto_trigger_enabled"))
-    would_trigger = enabled and bool(fired) and cooldown_ok
     return {
         "enabled": enabled,
         "fired": fired,
+        "ready": ready,
+        "waiting_for_reset": waiting_for_reset,
         "cooldown_ok": cooldown_ok,
-        "would_trigger": would_trigger,
+        "would_trigger": enabled and bool(ready) and cooldown_ok,
         "checks": checks,
     }
+
+
+def status():
+    return _decision(config_repository.get_config(), config_repository.get_value(STATE_KEY))
 
 
 def evaluate():
     config = config_repository.get_config()
     if not config.get("auto_trigger_enabled"):
         return [], {"enabled": False}
-
-    trig = config.get("trigger", {})
-    last_retrain = _last_retrain_time()
-    fired, checks = _assess(trig, last_retrain)
-
-    if not fired:
-        return [], {"enabled": True, "checks": checks, "note": "no_signal"}
-    if not _cooldown_ok(trig, last_retrain):
-        return [], {"enabled": True, "checks": checks, "fired": fired, "note": "cooldown"}
-    return fired, {"enabled": True, "checks": checks, "fired": fired}
-
-
-def _trigger(reason):
-    global _last_trigger
-    _last_trigger = datetime.now(timezone.utc)
-    retrain_service.trigger(reason)
+    with ingest_service.workspace_lease() as locked:
+        if not locked:
+            return [], {"enabled": True, "note": "busy"}
+        state = config_repository.get_value(STATE_KEY)
+        decision = _decision(config_repository.get_config(), state)
+        to_dispatch = decision["ready"] if decision["would_trigger"] else []
+        next_state = {
+            "signals": sorted(decision["waiting_for_reset"] + to_dispatch),
+            "dispatched_at": (state or {}).get("dispatched_at"),
+        }
+        if to_dispatch:
+            # Persist the claim before sending to Prefect in case its response is lost.
+            next_state["dispatched_at"] = datetime.now(timezone.utc).isoformat()
+        if next_state != state:
+            config_repository.set_config(next_state, key=STATE_KEY, updated_by="auto_trigger")
+        return to_dispatch, decision
 
 
 def _interval():
@@ -123,7 +132,7 @@ async def loop():
             if fired:
                 reason = "+".join(fired)
                 logger.warning("Auto-trigger retrain: %s | %s", reason, detail.get("checks"))
-                await asyncio.to_thread(_trigger, reason)
+                await asyncio.to_thread(retrain_service.trigger, reason)
         except Exception as err:
             logger.warning("auto_trigger loop loi: %s", err)
         interval = await asyncio.to_thread(_interval)

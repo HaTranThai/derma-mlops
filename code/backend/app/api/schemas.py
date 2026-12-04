@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -44,6 +44,10 @@ class PredictionRecord(BaseModel):
     data_version: Optional[str] = None
     is_low_confidence: bool
     image_url: Optional[str] = None
+    review_status: Literal["pending", "reviewed"] = "pending"
+    review_label: Optional[str] = None
+    reviewer: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
 
 
 class PredictionList(BaseModel):
@@ -53,25 +57,16 @@ class PredictionList(BaseModel):
     limit: int
 
 
-class ReviewQueueItem(BaseModel):
-    prediction_id: str
-    created_at: datetime
-    predicted_class: str
-    confidence: float
-    image_url: Optional[str] = None
-
-
-class ReviewQueueList(BaseModel):
-    items: List[ReviewQueueItem]
-    total: int
-    page: int
-    limit: int
-
-
 class SubmitReviewRequest(BaseModel):
+    prediction_id: str = Field(min_length=1, max_length=40)
+    review_label: str = Field(min_length=1, max_length=16)
+
+
+class ReviewConfirmation(BaseModel):
     prediction_id: str
     review_label: str
-    reviewer: str = "simulated"
+    reviewer: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
 
 
 class ReviewRecord(BaseModel):

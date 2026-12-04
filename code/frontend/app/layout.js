@@ -12,8 +12,8 @@ export default function RootLayout({ children }) {
     <html lang="vi">
       <body className="font-sans">
         <AuthGate>{children}</AuthGate>
-        <footer className="mx-auto max-w-6xl px-4 pb-10 pt-6 text-center text-xs text-slate-400">
-          DermaMLOps · Công cụ hỗ trợ tham khảo — không thay thế chẩn đoán của bác sĩ chuyên khoa.
+        <footer className="workspace pb-6 pt-4 text-center text-xs text-slate-500">
+          DermaMLOps · Kết quả AI dùng để tham khảo khi bác sĩ xem ảnh soi da
         </footer>
       </body>
     </html>

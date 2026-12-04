@@ -44,7 +44,7 @@ def get_target_layer(model, name):
 
 
 class ModelService:
-    def __init__(self, model_path=None, model_key=None):
+    def __init__(self, model_path=None, model_key=None, production_metadata=None):
         from app.services import model_store
 
         self.device = torch.device("cpu")
@@ -56,7 +56,8 @@ class ModelService:
             checkpoint = model_store.load_checkpoint(model_key)
         else:
             self.source = f"{model_store.BUCKET}/{model_store.PROD_KEY}"
-            checkpoint = model_store.load_production_checkpoint()
+            checkpoint = (model_store.load_production_checkpoint() if production_metadata is None
+                          else model_store.load_production_checkpoint(production_metadata))
         checkpoint = normalize_checkpoint(checkpoint)
         self.model_path = self.source
         self.checkpoint_format = checkpoint["format"]

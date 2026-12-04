@@ -46,3 +46,8 @@ def test_macro_f1_margin_rejects_noise_improvement():
     prod = {"macro_f1": 0.50, "melanoma_recall": 0.50, "accuracy": 0.60}
     cand = {"macro_f1": 0.502, "melanoma_recall": 0.51, "accuracy": 0.60}
     assert evaluate_gate(prod, cand, PROMOTE_RULES)["passed"] is False
+
+
+def test_missing_or_nonfinite_metrics_fail_closed():
+    assert not evaluate_gate({}, PROD)["passed"]
+    assert not evaluate_gate(PROD, {**PROD, "accuracy": float("nan")})["passed"]

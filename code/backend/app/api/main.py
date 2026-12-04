@@ -3,17 +3,14 @@ import logging
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.deps import get_current_user
-from app.api.routers import admin, auth, health, monitoring, predict, predictions, reviews
+from app.api.routers import admin, auth, cases, health, monitoring, predict, predictions, reviews
 from app.db.database import pool
 from app.db.init_db import init_db
 from app.repositories import user_repository
 from app.services import auto_trigger, model_refresh
-from app.services.gradcam_service import GradCAM
-from app.services.model_service import ModelService
 from app.services.storage_service import StorageService
 
 logger = logging.getLogger("api")
@@ -38,19 +35,13 @@ async def lifespan(app: FastAPI):
             logger.warning("Khoi tao DB/MinIO lan %s that bai: %s", attempt, err)
             time.sleep(3)
 
+    app.state.inference = (None, None)
     app.state.model_service = None
     app.state.gradcam = None
     app.state.production_revision = None
     for attempt in range(1, 6):
         try:
-            model_service = ModelService()
-            app.state.model_service = model_service
-            app.state.gradcam = GradCAM(model_service.model, model_service.target_layer)
-            logger.info("Model loaded tu MinIO: %s (%s)", model_service.model_version, model_service.source)
-            try:
-                app.state.production_revision = model_refresh.production_revision()
-            except Exception:
-                pass
+            model_refresh.reload_if_changed(app, force=True)
             break
         except Exception as err:
             logger.warning("Nap model tu MinIO lan %s that bai: %s", attempt, err)
@@ -80,8 +71,9 @@ app.add_middleware(
 )
 app.include_router(health.router)
 app.include_router(auth.router)
-app.include_router(predict.router, dependencies=[Depends(get_current_user)])
+app.include_router(predict.router)
 app.include_router(predictions.router)
-app.include_router(reviews.router, dependencies=[Depends(get_current_user)])
+app.include_router(reviews.router)
+app.include_router(cases.router)
 app.include_router(monitoring.router)
 app.include_router(admin.router)

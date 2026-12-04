@@ -30,3 +30,20 @@ def test_smoke_block_present():
 def test_promote_rules_cover_key_metrics():
     metrics = {rule["metric"] for rule in DEFAULT_RETRAIN_CONFIG["promote_rules"]}
     assert {"macro_f1", "melanoma_recall", "accuracy"} <= metrics
+
+
+def test_configuration_rejects_impossible_sample_window_and_invalid_model():
+    from copy import deepcopy
+
+    import pytest
+    from app.repositories.config_repository import DEFAULT_RETRAIN_CONFIG, validate_retrain_config
+
+    config = deepcopy(DEFAULT_RETRAIN_CONFIG)
+    validate_retrain_config(config)
+    config["trigger"]["min_samples"] = config["trigger"]["auto_window"] + 1
+    with pytest.raises(ValueError, match="cửa sổ"):
+        validate_retrain_config(config)
+    config = deepcopy(DEFAULT_RETRAIN_CONFIG)
+    config["smoke"]["archs"] = [{}]
+    with pytest.raises(ValueError, match="kiến trúc"):
+        validate_retrain_config(config)

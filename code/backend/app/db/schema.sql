@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS predictions (
 ALTER TABLE predictions ADD COLUMN IF NOT EXISTS prediction_entropy REAL;
 ALTER TABLE predictions ADD COLUMN IF NOT EXISTS confidence_margin REAL;
 ALTER TABLE predictions ADD COLUMN IF NOT EXISTS temperature REAL NOT NULL DEFAULT 1.0;
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS submitted_by BIGINT;
+
+CREATE INDEX IF NOT EXISTS idx_pred_submitter_created ON predictions (submitted_by, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_pred_created ON predictions (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pred_class   ON predictions (predicted_class);
@@ -73,3 +76,56 @@ CREATE TABLE IF NOT EXISTS users (
     role          VARCHAR(16) NOT NULL DEFAULT 'doctor',
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_version BIGINT NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS lesion_cases (
+    id                  UUID PRIMARY KEY,
+    case_code           VARCHAR(24) NOT NULL UNIQUE,
+    patient_code        VARCHAR(32) NOT NULL,
+    lesion_location     VARCHAR(100) NOT NULL,
+    referral_reason     VARCHAR(500) NOT NULL,
+    submitted_by        BIGINT NOT NULL,
+    submitted_by_name   VARCHAR(64) NOT NULL,
+    status              VARCHAR(16) NOT NULL DEFAULT 'draft'
+                        CHECK (status IN ('draft', 'submitted', 'in_review', 'needs_info', 'completed')),
+    supplement_request  VARCHAR(500),
+    clinical_assessment VARCHAR(16),
+    clinical_label      VARCHAR(16),
+    clinical_note       VARCHAR(1000),
+    next_action         VARCHAR(24),
+    reviewed_by         VARCHAR(64),
+    reviewed_at         TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lesion_cases_submitter_updated
+ON lesion_cases (submitted_by, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS lesion_case_images (
+    id            UUID PRIMARY KEY,
+    case_id       UUID NOT NULL REFERENCES lesion_cases(id),
+    object_key    VARCHAR(255) NOT NULL UNIQUE,
+    content_type  VARCHAR(32) NOT NULL,
+    image_type    VARCHAR(16) NOT NULL
+                  CHECK (image_type IN ('locator', 'closeup', 'dermoscopic')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lesion_case_images_case ON lesion_case_images (case_id, created_at);
+
+CREATE TABLE IF NOT EXISTS lesion_case_events (
+    id            BIGSERIAL PRIMARY KEY,
+    case_id       UUID NOT NULL REFERENCES lesion_cases(id),
+    event         VARCHAR(24) NOT NULL,
+    actor         VARCHAR(64) NOT NULL,
+    note          VARCHAR(1000),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lesion_case_events_case ON lesion_case_events (case_id, id);
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS case_image_id UUID REFERENCES lesion_case_images(id);
+CREATE INDEX IF NOT EXISTS idx_pred_case_image ON predictions (case_image_id, created_at DESC)
+WHERE case_image_id IS NOT NULL;

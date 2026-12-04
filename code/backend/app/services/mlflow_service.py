@@ -1,4 +1,3 @@
-import json
 import io
 import logging
 import os
@@ -14,19 +13,6 @@ logger = logging.getLogger("mlflow_service")
 mlflow.set_tracking_uri(settings.MLFLOW_TRACKING_URI)
 
 MODEL_NAME = settings.MLFLOW_MODEL_NAME
-
-SEED_MODELS = [
-    {
-        "version_tag": "v1",
-        "metrics": {"macro_f1": 0.4066, "melanoma_recall": 0.4301, "accuracy": 0.7410},
-        "stage": "Production",
-    },
-    {
-        "version_tag": "v2",
-        "metrics": {"macro_f1": 0.7145, "melanoma_recall": 0.5806, "accuracy": 0.8410},
-        "stage": "Staging",
-    },
-]
 
 PROMOTE_RULES = [
     {"metric": "macro_f1", "rule": "not_worse", "margin": 0.005},
@@ -47,48 +33,12 @@ def _ensure_registered_model(client):
         client.create_registered_model(MODEL_NAME)
 
 
-def _log_artifact(version_tag, metrics):
-    if version_tag == "v2" and os.path.exists(settings.MODEL_PATH):
-        mlflow.log_artifact(settings.MODEL_PATH, artifact_path="model")
-        return
-    with tempfile.TemporaryDirectory() as folder:
-        path = os.path.join(folder, "metrics.json")
-        with open(path, "w") as handle:
-            json.dump(metrics, handle)
-        mlflow.log_artifact(path, artifact_path="model")
-
-
-def _seed_one(client, spec):
-    mlflow.set_experiment(settings.MLFLOW_EXPERIMENT)
-    with mlflow.start_run(run_name=f"seed_{spec['version_tag']}") as run:
-        mlflow.log_params({"architecture": "dermalitenet", "version": spec["version_tag"], "image_size": 224})
-        mlflow.log_metrics(spec["metrics"])
-        _log_artifact(spec["version_tag"], spec["metrics"])
-        run_id = run.info.run_id
-    version = client.create_model_version(
-        name=MODEL_NAME,
-        source=f"runs:/{run_id}/model",
-        run_id=run_id,
-        tags={"version_tag": spec["version_tag"]},
-    )
-    client.transition_model_version_stage(MODEL_NAME, version.version, spec["stage"])
-    return {"version": version.version, "tag": spec["version_tag"], "stage": spec["stage"]}
-
-
 def seed_models():
-    client = _client()
-    _ensure_registered_model(client)
-    existing = {mv.tags.get("version_tag"): mv for mv in client.search_model_versions(f"name='{MODEL_NAME}'")}
-    result = []
-    for spec in SEED_MODELS:
-        tag = spec["version_tag"]
-        if tag in existing:
-            version = existing[tag].version
-            client.transition_model_version_stage(MODEL_NAME, version, spec["stage"])
-            result.append({"version": int(version), "tag": tag, "stage": spec["stage"], "created": False})
-        else:
-            result.append({**_seed_one(client, spec), "created": True})
-    return result
+    if get_production() is not None:
+        raise ValueError("Hệ thống đã có Production. Hãy đăng ký candidate để đánh giá.")
+    if not os.path.isfile(settings.MODEL_PATH):
+        raise FileNotFoundError("Chưa có checkpoint cục bộ. Hãy đăng ký checkpoint từ MinIO.")
+    return [register_checkpoint(model_path=settings.MODEL_PATH, version_tag="bootstrap")]
 
 
 def _version_checkpoint_bytes(version):
@@ -102,17 +52,11 @@ def _version_checkpoint_bytes(version):
     return data, mv, run
 
 
-def _sync_production_to_store(version):
-    from app.services import model_store
+def load_version_checkpoint(version):
+    import torch
 
-    data, mv, run = _version_checkpoint_bytes(version)
-    meta = {
-        "version": int(version),
-        "tag": mv.tags.get("version_tag"),
-        "arch": run.data.params.get("architecture"),
-        "metrics": {k: round(float(v), 4) for k, v in run.data.metrics.items()},
-    }
-    model_store.set_production(data, meta)
+    data, _, _ = _version_checkpoint_bytes(version)
+    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=False)
 
 
 def update_run_metrics(version, metrics):
@@ -207,8 +151,8 @@ def register_checkpoint(model_path=None, model_key=None, version_tag="dermaliten
     return {**candidate, "arch": checkpoint["model_name"], "metrics": metrics}
 
 
-def get_candidate():
-    for item in reversed(list_versions()):
+def get_candidate(versions=None):
+    for item in reversed(list_versions() if versions is None else versions):
         if item["stage"] == "Staging":
             return item
     return None
@@ -242,44 +186,93 @@ def list_versions():
     return sorted(result, key=lambda item: item["version"])
 
 
+def _metric_value(metrics, key):
+    value = metrics.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 <= value <= 1 else None
+
+
 def evaluate_gate(production_metrics, candidate_metrics, rules=None):
-    rules = rules or PROMOTE_RULES
     checks = []
-    passed = True
-    for rule in rules:
-        metric = rule["metric"]
-        rtype = rule["rule"]
-        cand = float(candidate_metrics.get(metric, 0.0))
-        if rtype == "min":
-            floor = float(rule.get("min", 0.0))
-            ok = cand >= floor
-            checks.append({"metric": metric, "rule": "min", "floor": floor, "candidate": cand, "passed": ok})
+    for rule in rules or PROMOTE_RULES:
+        metric, kind = rule["metric"], rule["rule"]
+        candidate = _metric_value(candidate_metrics, metric)
+        production = _metric_value(production_metrics, metric)
+        check = {"metric": metric, "rule": kind, "candidate": candidate, "production": production}
+        valid = candidate is not None and (kind == "min" or production is not None)
+        if kind == "min":
+            threshold = rule.get("min", 0.0)
+            check["floor"] = threshold
+        elif kind == "tolerance":
+            threshold = (production or 0.0) - rule.get("max_drop", 0.0)
+        elif kind == "not_worse":
+            threshold = (production or 0.0) + rule.get("margin", 0.0) - 1e-9
         else:
-            prod = float(production_metrics.get(metric, 0.0))
-            if rtype == "tolerance":
-                ok = cand >= prod - rule.get("max_drop", 0.0)
-            else:
-                ok = cand >= prod - 1e-9 + rule.get("margin", 0.0)
-            checks.append({"metric": metric, "production": prod, "candidate": cand, "rule": rtype,
-                           "margin": rule.get("margin", 0.0), "passed": ok})
-        passed = passed and ok
-    return {"passed": passed, "checks": checks}
+            raise ValueError(f"Quy tắc gate không hợp lệ: {kind}")
+        check["passed"] = valid and candidate >= threshold
+        checks.append(check)
+    return {"passed": bool(checks) and all(check["passed"] for check in checks), "checks": checks}
 
 
-def promote_version(version):
-    client = _client()
-    client.transition_model_version_stage(
-        MODEL_NAME, str(version), "Production", archive_existing_versions=True
-    )
+def promote_version(version, *, verify_load=False):
+    from app.services import model_store
+
+    registry = _client()
+    version = str(version)
+    data, candidate, run = _version_checkpoint_bytes(version)
+    previous_versions = [str(item.version) for item in registry.search_model_versions(f"name='{MODEL_NAME}'")
+                         if item.current_stage == "Production" and str(item.version) != version]
+    if verify_load:
+        if candidate.current_stage != "Staging":
+            raise ValueError("Chỉ có thể Promote phiên bản ở Staging")
+        active = model_store.production_metadata()
+        if active and previous_versions and str(active.get("version")) not in previous_versions:
+            raise ValueError("MLflow và MinIO đang khác phiên bản Production. Cần đối soát trước khi promote.")
+    metadata = model_store.prepare_production(data, {
+        "version": int(version), "tag": candidate.tags.get("version_tag"),
+        "arch": run.data.params.get("architecture"),
+        "metrics": dict(run.data.metrics),
+    })
+    if verify_load:
+        from app.services.model_service import ModelService
+
+        ModelService(production_metadata=metadata)
+
+    def set_stage(model_version, stage):
+        registry.transition_model_version_stage(MODEL_NAME, model_version, stage, archive_existing_versions=False)
+
+    def restore_stages():
+        try:
+            set_stage(version, candidate.current_stage)
+            for previous_version in previous_versions:
+                set_stage(previous_version, "Production")
+        except Exception as error:
+            raise RuntimeError("Khôi phục MLflow thất bại. Cần đối soát Production trước khi thử lại.") from error
+
     try:
-        _sync_production_to_store(version)
-    except Exception as err:
-        logger.warning("Sync production -> models bucket loi: %s", err)
-        raise RuntimeError(f"Không đồng bộ được model Production vào MinIO: {err}") from err
+        for previous_version in previous_versions:
+            set_stage(previous_version, "Staging")
+        set_stage(version, "Production")
+    except Exception as error:
+        restore_stages()
+        raise RuntimeError("Cập nhật MLflow thất bại. Hệ thống giữ phiên bản đang phục vụ.") from error
+
+    try:
+        model_store.activate_production(metadata)
+    except Exception as error:
+        try:
+            active = model_store.production_metadata()
+        except Exception as check_error:
+            raise RuntimeError("Chưa xác định được trạng thái Production. Cần đối soát MLflow và MinIO.") from check_error
+        if active and active.get("model_key") == metadata["model_key"]:
+            return
+        restore_stages()
+        raise RuntimeError("Cập nhật MinIO thất bại. Hệ thống giữ phiên bản đang phục vụ.") from error
 
 
-def get_production():
-    for item in list_versions():
+def get_production(versions=None):
+    for item in (list_versions() if versions is None else versions):
         if item["stage"] == "Production":
             return item
     return None

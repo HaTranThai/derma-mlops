@@ -1,12 +1,12 @@
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from typing import Annotated
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.api.deps import require_admin
 from app.core.config import settings
 from app.repositories import config_repository, run_repository, user_repository
-from app.services import auto_trigger, eval_service, ingest_service, mlflow_service, model_refresh, prefect_trigger, retrain_service
-from app.services.gradcam_service import GradCAM
-from app.services.model_service import ModelService
+from app.services import auto_trigger, ingest_service, mlflow_service, model_refresh, retrain_service
 
 router = APIRouter(prefix="/admin")
 
@@ -36,7 +36,13 @@ class RegisterCheckpointRequest(BaseModel):
 
 @router.post("/seed-models", dependencies=[Depends(require_admin)])
 def seed_models():
-    return {"created": mlflow_service.seed_models()}
+    try:
+        with ingest_service.workspace_lease() as locked:
+            if not locked:
+                raise HTTPException(status_code=409, detail="Đang có lượt sử dụng dữ liệu")
+            return {"created": mlflow_service.seed_models()}
+    except (ValueError, FileNotFoundError) as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err
 
 
 @router.get("/models", dependencies=[Depends(require_admin)])
@@ -62,63 +68,83 @@ def get_config():
 
 
 @router.put("/config", dependencies=[Depends(require_admin)])
-def update_config(value: dict = Body(...)):
-    return config_repository.set_config(value)
+def update_config(value: dict = Body(...), admin=Depends(require_admin)):
+    try:
+        config_repository.validate_retrain_config(value)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    return config_repository.set_config(value, updated_by=admin["username"])
 
 
 @router.post("/ingest-reviews", dependencies=[Depends(require_admin)])
 def ingest_reviews():
-    return ingest_service.ingest_reviews()
+    try:
+        return ingest_service.ingest_reviews()
+    except (OSError, ValueError) as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err
 
 
 @router.post("/retrain", dependencies=[Depends(require_admin)])
 def retrain():
-    return retrain_service.trigger("manual")
-
-
-@router.post("/promote/{version}", dependencies=[Depends(require_admin)])
-def promote(request: Request, version: int):
     try:
-        mlflow_service.promote_version(version)
-        model_service = ModelService()
-    except Exception as err:
-        raise HTTPException(status_code=400, detail=f"Không promote được model: {err}")
-    request.app.state.model_service = model_service
-    request.app.state.gradcam = GradCAM(model_service.model, model_service.target_layer)
-    request.app.state.production_revision = model_refresh.production_revision()
-    return {
-        "status": "ok",
-        "promoted_version": version,
-        "serving_model": model_service.model_version,
-    }
+        return retrain_service.trigger("manual")
+    except RuntimeError as err:
+        raise HTTPException(status_code=503, detail=str(err)) from err
+
+
+@router.post("/promote/{version}")
+def promote(request: Request, version: int, admin=Depends(require_admin)):
+    result = retrain_service.publish_registered(version, actor=admin["username"])
+    if result["status"] == "busy":
+        raise HTTPException(status_code=409, detail="Đang có lượt ingest, retrain hoặc phát hành khác")
+    if not result.get("promoted"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "Chỉ có thể Promote phiên bản ở Staging")
+    try:
+        model_refresh.reload_if_changed(request.app, force=True)
+    except Exception:
+        return {"status": "pending_reload", "promoted_version": version}
+    return {"status": "ok", "promoted_version": version,
+            "serving_model": request.app.state.model_service.model_version}
 
 
 @router.post("/eval-production-val", dependencies=[Depends(require_admin)])
-def eval_production_val(request: Request):
-    model_service = request.app.state.model_service
-    if model_service is None:
-        raise HTTPException(status_code=503, detail="Model chưa được nạp")
+def eval_production_val():
+    from app.services import trainer
+    from app.services.checkpoint_service import normalize_checkpoint
+
     production = mlflow_service.get_production()
     if production is None:
         raise HTTPException(status_code=404, detail="Chưa có model Production")
-    metrics = eval_service.evaluate_on_val(model_service, settings.DATASET_VAL_PATH)
-    mlflow_service.update_run_metrics(production["version"], metrics)
-    return {
-        "version": production["version"],
-        "tag": production["tag"],
-        "model_version": model_service.model_version,
-        "val_metrics": metrics,
-    }
+    try:
+        checkpoint = mlflow_service.load_version_checkpoint(production["version"])
+        identity = normalize_checkpoint(checkpoint)
+        metrics = trainer.evaluate_checkpoint_on_val(checkpoint)
+        if not metrics:
+            raise ValueError("Tập validation chưa sẵn sàng")
+        mlflow_service.update_run_metrics(production["version"], metrics)
+    except Exception as err:
+        raise HTTPException(status_code=409, detail=f"Không đánh giá được Production: {err}") from err
+    return {"version": production["version"], "tag": production["tag"],
+            "model_version": f"{identity['model_name']}_{identity['version']}", "val_metrics": metrics}
 
 
 @router.get("/gate", dependencies=[Depends(require_admin)])
-def gate_preview():
-    production = mlflow_service.get_production()
-    candidate = mlflow_service.get_candidate()
+def gate_preview(version: Annotated[int | None, Query(ge=1)] = None):
+    versions = mlflow_service.list_versions()
+    production = mlflow_service.get_production(versions)
+    if version is None:
+        candidate = mlflow_service.get_candidate(versions)
+    else:
+        candidate = next((item for item in versions if item["version"] == version), None)
+        if candidate is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phiên bản mô hình")
     if production is None or candidate is None:
         return {"production": production, "candidate": candidate, "gate": None}
     config = config_repository.get_config()
-    gate = mlflow_service.evaluate_gate(production["metrics"], candidate["metrics"], config.get("promote_rules"))
+    try:
+        gate = mlflow_service.evaluate_gate(production["metrics"], candidate["metrics"], config.get("promote_rules"))
+    except (KeyError, TypeError, ValueError):
+        gate = None
     return {"production": production, "candidate": candidate, "gate": gate}
 
 
@@ -147,9 +173,8 @@ def create_user(payload: CreateUserRequest, _admin=Depends(require_admin)):
         raise HTTPException(status_code=400, detail="Mật khẩu tối thiểu 6 ký tự")
     if payload.role not in ROLES:
         raise HTTPException(status_code=400, detail=f"Role không hợp lệ (cho phép: {', '.join(sorted(ROLES))})")
-    if user_repository.get_user(username) is not None:
+    if not user_repository.create_user(username, payload.password, payload.role):
         raise HTTPException(status_code=409, detail="Tài khoản đã tồn tại")
-    user_repository.create_user(username, payload.password, payload.role)
     return {"username": username, "role": payload.role}
 
 
@@ -164,14 +189,13 @@ def reset_password(username: str, payload: PasswordRequest, _admin=Depends(requi
 
 @router.delete("/users/{username}")
 def delete_user(username: str, admin=Depends(require_admin)):
-    target = user_repository.get_user(username)
-    if target is None:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản")
     if username == admin["username"]:
         raise HTTPException(status_code=400, detail="Không thể tự xoá tài khoản đang đăng nhập")
-    if target["role"] == "admin" and user_repository.count_admins() <= 1:
+    result = user_repository.delete_user(username)
+    if result == "missing":
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản")
+    if result == "last_admin":
         raise HTTPException(status_code=400, detail="Không thể xoá admin cuối cùng")
-    user_repository.delete_user(username)
     return {"status": "ok", "deleted": username}
 
 
@@ -181,10 +205,10 @@ def reload_model(
     model_path: str = Body(default=None, embed=True),
     model_key: str = Body(default=None, embed=True),
 ):
+    if model_path or model_key:
+        raise HTTPException(status_code=400, detail="Đăng ký và kiểm tra checkpoint qua Model Registry trước khi phát hành.")
     try:
-        model_service = ModelService(model_path=model_path, model_key=model_key)
+        model_refresh.reload_if_changed(request.app, force=True)
     except Exception as err:
-        raise HTTPException(status_code=400, detail=f"Không nạp được model: {err}")
-    request.app.state.model_service = model_service
-    request.app.state.gradcam = GradCAM(model_service.model, model_service.target_layer)
-    return {"status": "ok", "model_version": model_service.model_version}
+        raise HTTPException(status_code=503, detail=f"Không nạp được Production: {err}") from err
+    return {"status": "ok", "model_version": request.app.state.model_service.model_version}
